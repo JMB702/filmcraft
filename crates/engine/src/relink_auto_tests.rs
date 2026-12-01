@@ -266,11 +266,33 @@ fn without_a_fingerprint_another_duration_is_not_linked() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The project file at `path` rewritten the way projects were saved before media paths were
+/// stored relative to the project (#3067): every media path absolute, under `root`.
+fn store_absolute(path: &str, root: &Path) {
+    fn walk(v: &mut Value, root: &Path, n: &mut usize) {
+        match v {
+            Value::String(t) if t.starts_with("../Media/") => {
+                *t = ps(&root.join(&t[3..]));
+                *n += 1;
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, root, n)),
+            Value::Object(o) => o.values_mut().for_each(|x| walk(x, root, n)),
+            _ => {}
+        }
+    }
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut n = 0;
+    walk(&mut doc, root, &mut n);
+    assert!(n > 0, "the saved project stores its media relative to itself");
+    std::fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
+}
+
 #[test]
 fn a_moved_project_folder_finds_its_media_again() {
+    // a project saved before media paths were stored relative to it: absolute paths
     let root = tmp_dir("auto-project-moved");
     let (path, items) = saved(&root, &["a.mov", "b.mov"]);
-    let _ = path;
+    store_absolute(&path, &root);
     // the whole job folder moves: project and media together
     let moved = tmp_dir("auto-project-moved-dest").join("Job");
     std::fs::rename(&root, &moved).unwrap();
@@ -278,6 +300,15 @@ fn a_moved_project_folder_finds_its_media_again() {
     let mut s = open_with(&path, Arc::new(Host::default()));
     let r = find(&mut s);
     assert_eq!(r["relinked"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(Path::new(&path_of(&s, items[0])), moved.join("Media/a.mov"));
+    let _ = std::fs::remove_dir_all(moved.parent().unwrap());
+
+    // saved now, the paths travel with the project and nothing goes missing
+    let root = tmp_dir("auto-project-moved-new");
+    let (_, items) = saved(&root, &["a.mov"]);
+    let moved = tmp_dir("auto-project-moved-new-dest").join("Job");
+    std::fs::rename(&root, &moved).unwrap();
+    let s = open_with(&ps(&moved.join("Project/p.fcproj")), Arc::new(Host::default()));
     assert_eq!(Path::new(&path_of(&s, items[0])), moved.join("Media/a.mov"));
     let _ = std::fs::remove_dir_all(moved.parent().unwrap());
 }

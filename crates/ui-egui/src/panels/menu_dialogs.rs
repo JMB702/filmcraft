@@ -27,6 +27,16 @@ use crate::dock::PanelKind;
 use crate::native_dialogs::FileDialog;
 use crate::state::ClipDialogDraft;
 
+fn find_columns(app: &FilmcraftApp) -> Vec<(String, String)> {
+    let mut columns = pairs(&COLUMNS);
+    for c in filmcraft_engine::project_panel::all_columns(&app.session.project) {
+        if !filmcraft_engine::project_panel::BUILTIN_COLUMNS.contains(&c.as_str()) {
+            columns.push((c.clone(), c));
+        }
+    }
+    columns
+}
+
 /// Frontend state of the M3.11 menu items (`UiState::extras`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -172,7 +182,10 @@ pub fn system_report(app: &FilmcraftApp) -> Value {
 }
 
 /// Menu / shortcut entry points. Returns None for ids this module doesn't handle.
-pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Result<Value, String>> {
+/// `dialogs`: whether a command sent without parameters may open its dialog (a menu, a shortcut,
+/// `ui.menu.invoke`); from `engine.execute` it may not (#1540), and the command goes on to the
+/// engine instead. The UI commands above the dialogs answer either way.
+pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value, dialogs: bool) -> Option<Result<Value, String>> {
     // New Item sends the bin it was clicked in (null = root); the Color Matte dialog takes it
     let carried = if id == "file.newColorMatte" { crate::panels::project::bin_only(params) } else { None };
     let empty = params.as_object().is_none_or(|m| m.is_empty()) || carried.is_some();
@@ -215,7 +228,8 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
             }
             return Some(r);
         }
-        "file.exportSelectionProject" | "file.exportAle" if params.get("path").is_none() => {
+        // the native pickers are dialogs too: not from `engine.execute` (#1540)
+        "file.exportSelectionProject" | "file.exportAle" if params.get("path").is_none() && dialogs => {
             if let Err(e) = enabled(app, id) {
                 return Some(Err(e));
             }
@@ -236,7 +250,7 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
             }));
         }
         // Color Grading panel menu ▸ Export .cube…: ask where to save the grade, then export it
-        "lumetri.exportCube" if params.get("path").is_none() => {
+        "lumetri.exportCube" if params.get("path").is_none() && dialogs => {
             if let Err(e) = enabled(app, id) {
                 return Some(Err(e));
             }
@@ -269,7 +283,7 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
                 r
             }));
         }
-        "file.mediaPropertiesFile" if params.get("path").is_none() => {
+        "file.mediaPropertiesFile" if params.get("path").is_none() && dialogs => {
             let exts: Vec<&str> =
                 filmcraft_media::VIDEO_EXTENSIONS.iter().chain(filmcraft_media::AUDIO_EXTENSIONS).chain(filmcraft_media::STILL_EXTENSIONS).copied().collect();
             let id = id.to_string();
@@ -285,7 +299,7 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
         }
         _ => {}
     }
-    if !empty {
+    if !empty || !dialogs {
         return None;
     }
     let cmd = dialog_command(id)?;
@@ -464,7 +478,7 @@ fn combo(ui: &mut egui::Ui, elems: &mut Elems, id: &str, label: &str, value: &mu
         }
         let cur = value.as_str().unwrap_or_default().to_string();
         let shown = options.iter().find(|o| o.0 == cur).map(|o| o.1.clone()).unwrap_or(cur.clone());
-        let r = craft_ui::ComboBox::from_id_salt(id).selected_text(crate::i18n::t(&shown)).show_ui(ui, |ui| {
+        let r = crate::legacy_dropdown::Dropdown::from_id_salt(id).selected_text(crate::i18n::t(&shown)).show_ui(ui, |ui| {
             for (k, l) in options {
                 if ui.selectable_label(cur == *k, crate::i18n::t(l)).clicked() {
                     *value = json!(k);
@@ -542,7 +556,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
                         &[("all", tl!("Clip Names and Markers")), ("clips", tl!("Clip Names")), ("markers", tl!("Markers"))],
                     );
                 } else {
-                    let cols = pairs(&COLUMNS);
+                    let cols = find_columns(app);
                     let ops: Vec<(String, String)> = FindOp::ALL.iter().map(|o| (o.name().to_string(), o.label().to_string())).collect();
                     for n in 0..2 {
                         let mut row = p["rows"][n].clone();
@@ -574,7 +588,7 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
             }
             "file.newSearchBin" => {
                 text(ui, &mut elems, pre, p, "name", tl!("Name:"), 220.0);
-                combo(ui, &mut elems, "searchBin.column", tl!("Search:"), &mut p["column"], &pairs(&COLUMNS));
+                combo(ui, &mut elems, "searchBin.column", tl!("Search:"), &mut p["column"], &find_columns(app));
                 let ops: Vec<(String, String)> = FindOp::ALL.iter().map(|o| (o.name().to_string(), o.label().to_string())).collect();
                 combo(ui, &mut elems, "searchBin.operator", "", &mut p["operator"], &ops);
                 text(ui, &mut elems, pre, p, "text", tl!("Find:"), 220.0);

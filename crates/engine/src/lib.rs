@@ -56,12 +56,15 @@ pub mod remix;
 pub mod review;
 pub mod scene_detect;
 pub mod scopes;
+pub mod script_commands;
 pub mod sequence_extras;
 pub mod sequence_tools;
 pub mod settings;
 pub mod shortcut_presets;
 pub mod shortcuts;
+pub mod slip;
 pub mod source_monitor;
+pub mod still_migration;
 pub mod sync;
 pub mod transcript;
 pub mod transcription;
@@ -173,6 +176,15 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 /// Host services (file access, clipboard…) injected by the frontend.
 pub trait Services: Send + Sync {
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>>;
+    /// Read a whole file, refusing one over `max` bytes. Hosts that can read natively override
+    /// this so an oversize file is refused before its bytes fill memory.
+    fn read_file_bounded(&self, path: &str, max: u64) -> std::io::Result<Vec<u8>> {
+        let bytes = self.read_file(path)?;
+        if bytes.len() as u64 > max {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{path}: {} bytes is over the {max} byte limit", bytes.len())));
+        }
+        Ok(bytes)
+    }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()>;
     /// Publish a complete new file only when the final path is unoccupied. Publication must
     /// reject a concurrent collision; a prior existence check alone is insufficient.
@@ -259,6 +271,9 @@ pub struct FsServices;
 impl Services for FsServices {
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
         filmcraft_media::reader::read_regular_file(std::path::Path::new(path))
+    }
+    fn read_file_bounded(&self, path: &str, max: u64) -> std::io::Result<Vec<u8>> {
+        filmcraft_media::reader::read_regular_file_bounded(std::path::Path::new(path), max)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         // Atomic + durable: temp file in the same directory, fsync, rename, fsync the directory.
@@ -448,6 +463,9 @@ pub struct EditorState {
     /// off: a sequence edits in as its clips instead of one nested clip.
     #[serde(default)]
     pub sequences_as_clips: bool,
+    /// Lined Script tab identities, independent of document edits.
+    #[serde(default)]
+    pub script_tabs: filmcraft_project::ScriptTabsView,
     /// Open sequences (timeline tabs), in tab order.
     pub open_sequences: Vec<ItemId>,
     /// How each sequence is shown in the Timeline panel (zoom, scroll, track heights): every
@@ -554,6 +572,8 @@ pub enum Event {
     },
     OpenSequence(ItemId),
     OpenSource(ItemId),
+    /// Show the source monitor while retaining the panel that requested the cue.
+    CueSource(ItemId),
     /// Show this item in the Project panel (Reveal in Project).
     RevealInProject(ItemId),
     /// Put this text on the clipboard (a review link from `review.share`).
@@ -839,7 +859,7 @@ impl Session {
         let guard = dirty.then(|| disk_watch::autosave_expectation(self));
         let Some(p) = self.persistence.as_mut() else { return };
         match guard {
-            Some(guard) => p.send_dirty(self.project.clone(), self.revision, self.path.clone(), guard),
+            Some(guard) => p.send_dirty(self.project.clone(), self.media.clone(), self.revision, self.path.clone(), guard),
             None => p.send_clean(),
         }
         p.last_sent = Some(cur);
@@ -1062,6 +1082,7 @@ impl Session {
     pub fn project_view(&self) -> filmcraft_project::ProjectView {
         let is_seq = |id: &ItemId| self.project.sequence(*id).is_some();
         filmcraft_project::ProjectView {
+            script_tabs: self.state.script_tabs.clone().checked(&self.project),
             open_sequences: self.state.open_sequences.iter().copied().filter(is_seq).collect(),
             active_sequence: self.state.active_sequence.filter(is_seq),
             sequences: self.state.timeline_views.iter().filter(|(id, _)| is_seq(id)).map(|(id, v)| (*id, *v)).collect(),
@@ -1075,6 +1096,10 @@ impl Session {
     /// view without any open sequence leaves the project on its first sequence: a project saved
     /// by a session that never showed one (a script, the CLI) should not open on an empty Timeline.
     pub fn restore_project_view(&mut self, view: filmcraft_project::ProjectView) {
+        self.state.script_tabs = view.script_tabs.checked(&self.project);
+        if !self.prefs.timeline.restore_open_sequences {
+            return;
+        }
         let mut open: Vec<ItemId> = Vec::new();
         for id in view.open_sequences {
             if self.project.sequence(id).is_some() && !open.contains(&id) {
@@ -1493,7 +1518,7 @@ pub fn media_duration(p: &Project, _pool: &MediaPool, id: ItemId) -> Option<Tick
                 id = *parent;
                 continue;
             }
-            filmcraft_project::ItemKind::AdjustmentLayer { .. } | filmcraft_project::ItemKind::Graphic { .. } => None,
+            filmcraft_project::ItemKind::AdjustmentLayer { .. } | filmcraft_project::ItemKind::Graphic { .. } | filmcraft_project::ItemKind::Script(_) => None,
         };
     }
     None
@@ -1621,9 +1646,13 @@ mod settings_tests;
 #[cfg(test)]
 mod shortcuts_tests;
 #[cfg(test)]
+mod slip_tests;
+#[cfg(test)]
 mod split_edit_ripple_trim_tests;
 #[cfg(test)]
 mod start_timecode_tests;
+#[cfg(test)]
+mod still_migration_tests;
 #[cfg(test)]
 mod stored_paths_tests;
 #[cfg(test)]

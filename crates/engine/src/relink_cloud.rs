@@ -179,7 +179,7 @@ fn check_landed(s: &mut Session, id: ItemId, file: &str) -> std::result::Result<
                 via: crate::relink_auto::Via::Spotlight,
                 signals: signals(&m, &c).into_iter().map(str::to_string).collect(),
             };
-            crate::relink::apply(s, vec![Plan { item: id, cand: c }], false, "Link Downloaded Media").map_err(|e| e.to_string())?;
+            crate::relink::apply(s, vec![Plan { item: id, cand: c }], false, None, "Link Downloaded Media").map_err(|e| e.to_string())?;
             if let Some(r) = s.offline.report.as_mut() {
                 r.linked.push(row);
                 r.downloading.retain(|i| *i != id.0);

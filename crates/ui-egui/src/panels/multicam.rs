@@ -23,7 +23,7 @@
 //!   `mcam.marker`, `mcam.offset`, `mcam.audio.<camera1|all|switch>`,
 //!   `mcam.cameraNames.<clip|track|metadata>`, `mcam.processedBin`, `mcam.ok`, `mcam.cancel`.
 
-use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, PointerButton, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use filmcraft_project::ItemId;
 use filmcraft_time::Tick;
 use serde_json::{Value, json};
@@ -388,6 +388,34 @@ fn empty_grid(app: &mut FilmcraftApp, ui: &mut egui::Ui, area: Rect) {
     }
 }
 
+/// Whether this activation switches only video. On macOS the runtime delivers Control-click as a secondary click.
+fn angle_click(response: &egui::Response) -> Option<bool> {
+    let button = if response.clicked() {
+        PointerButton::Primary
+    } else if response.clicked_by(PointerButton::Secondary) && craft_ui::runtime::windows::os_of(&response.ctx) == craft_host::target::Os::Mac {
+        PointerButton::Secondary
+    } else {
+        return None;
+    };
+    // A modifier can be released later in the same frame. Use the button release on this cell
+    // when present, and the current modifiers for a keyboard or accessibility activation.
+    let modifiers = response.ctx.input(|input| {
+        for event in input.events.iter().rev() {
+            if let egui::Event::PointerButton { pos, button: released, pressed: false, modifiers } = event
+                && *released == button
+                && response.interact_rect.contains(*pos)
+            {
+                return *modifiers;
+            }
+        }
+        input.modifiers
+    });
+    if button == PointerButton::Secondary {
+        return (modifiers.ctrl && !modifiers.alt && !modifiers.command).then_some(true);
+    }
+    Some(modifiers.ctrl || modifiers.command)
+}
+
 /// The angle grid of the Multi-Camera view in `area`.
 pub fn grid(app: &mut FilmcraftApp, ui: &mut egui::Ui, area: Rect) {
     let t = app.tokens;
@@ -456,12 +484,7 @@ pub fn grid(app: &mut FilmcraftApp, ui: &mut egui::Ui, area: Rect) {
         // pictures and which angle is live. The camera's name stays on its automation element.
         let resp = ui.interact(cell, egui::Id::unique(("multicam-angle", k)), Sense::click());
         app.auto.add(&format!("program.multicam.angle.{}", k + 1), cell, &name);
-        if resp.clicked() {
-            // modifiers held now, or carried by the click event (synthetic input)
-            let video_only = ui.input(|i| {
-                let ev = i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { modifiers: m, .. } if m.ctrl || m.command));
-                i.modifiers.ctrl || i.modifiers.command || ev
-            });
+        if let Some(video_only) = angle_click(&resp) {
             click = Some((k + 1, video_only));
         }
         if resp.hovered() {

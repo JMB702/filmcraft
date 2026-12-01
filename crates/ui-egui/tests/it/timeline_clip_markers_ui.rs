@@ -34,7 +34,7 @@ impl Driver {
         let clip = s.active_sequence().unwrap().video_tracks[0].items[0].id;
         let (tx, rx) = channel();
         let app = FilmcraftApp::new(s).with_control(rx);
-        let harness = Harness::builder().with_size(egui::vec2(1600.0, 980.0)).with_max_steps(10_000).build_eframe(move |_cc| app);
+        let harness = crate::support::build(crate::support::builder(), app);
         let mut d = Driver { harness, tx, item, clip };
         d.frames(4);
         d.ok("ui.set", json!({"timeline": {"pps": 100.0, "scroll": 0.0}}));

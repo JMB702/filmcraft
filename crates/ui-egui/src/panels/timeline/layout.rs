@@ -42,6 +42,12 @@ pub struct Panes {
 /// How far inside a pane's edge a drag starts scrolling it, in points.
 pub const EDGE_BAND: f32 = 16.0;
 
+/// The edge band of a pane `h` points tall: [`EDGE_BAND`], but never more than a tenth of the
+/// pane, so on a short Timeline a drag onto the lowest track in view does not start scrolling.
+fn edge_band(h: f32) -> f32 {
+    EDGE_BAND.min(h * 0.1).max(0.0)
+}
+
 /// Points a second a drag scrolls the tracks with the pointer `d` points into an edge band
 /// (more than [`EDGE_BAND`] once it is past the edge): faster the farther it goes, up to a cap.
 pub fn edge_speed(d: f32) -> f32 {
@@ -84,7 +90,7 @@ impl Layout {
     /// The rate (points a second) at which a drag with the pointer at `y` scrolls the video and
     /// audio tracks, as `(v_scroll, a_scroll)` changes. Past the top of the video pane the video
     /// tracks scroll up toward the highest track; past the bottom of the audio pane the audio
-    /// tracks scroll down toward the last one. Within [`EDGE_BAND`] of the divider, a drag that
+    /// tracks scroll down toward the last one. Within the edge band of the divider, a drag that
     /// began in that pane (`own`) scrolls it back toward V1 or A1. `cross`: the drag may reach
     /// into the other pane (a marquee), so the other pane's outer edge scrolls it too; a clip
     /// move stays on its own kind of track and scrolls only its own pane.
@@ -94,20 +100,21 @@ impl Layout {
             return (0.0, 0.0);
         }
         let (mut dv, mut da) = (0.0, 0.0);
+        let audio_top = self.split_y + DIVIDER_H;
+        let (vband, aband) = (edge_band(self.split_y - p.video_top), edge_band(p.audio_bottom - audio_top));
         if own == TrackKind::Video || cross {
-            dv += edge_speed(p.video_top + EDGE_BAND - y);
+            dv += edge_speed(p.video_top + vband - y);
         }
         if own == TrackKind::Audio || cross {
-            da += edge_speed(y - (p.audio_bottom - EDGE_BAND));
+            da += edge_speed(y - (p.audio_bottom - aband));
         }
         // the inner edges only within the band: past the divider the pointer is reaching into
         // the other pane, not asking for more of this one
-        let audio_top = self.split_y + DIVIDER_H;
         if own == TrackKind::Video && y < self.split_y {
-            dv -= edge_speed(y - (self.split_y - EDGE_BAND));
+            dv -= edge_speed(y - (self.split_y - vband));
         }
         if own == TrackKind::Audio && y >= audio_top {
-            da -= edge_speed(audio_top + EDGE_BAND - y);
+            da -= edge_speed(audio_top + aband - y);
         }
         // nothing left to show that way: no scrolling (and no repaints asked for)
         let stop = |rate: f32, at: f32, max: f32| if (rate > 0.0 && at >= max) || (rate < 0.0 && at <= 0.0) { 0.0 } else { rate };

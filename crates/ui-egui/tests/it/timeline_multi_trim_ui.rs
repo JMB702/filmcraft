@@ -43,7 +43,7 @@ impl Driver {
         let clips = (0..3).map(|k| (q.video_tracks[k].items[0].id, q.audio_tracks[k].items[0].id)).collect();
         let (tx, rx) = channel();
         let app = FilmcraftApp::new(s).with_control(rx);
-        let harness = Harness::builder().with_size(egui::vec2(1600.0, 980.0)).with_max_steps(10_000).build_eframe(move |_cc| app);
+        let harness = crate::support::build(crate::support::builder(), app);
         let mut d = Driver { harness, tx, pointer: egui::Pos2::ZERO, clips };
         d.frames(4);
         d.ok("ui.set", json!({"timeline": {"pps": 100.0, "scroll": 0.0}}));

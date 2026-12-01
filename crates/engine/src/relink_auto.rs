@@ -845,7 +845,7 @@ pub fn apply_outcome(s: &mut Session, o: Outcome, quiet: bool) -> Result<Value> 
         plans.push(Plan { item: l.item, cand: l.cand });
     }
     if !plans.is_empty() {
-        apply(s, plans, false, "Automatic Relink")?;
+        apply(s, plans, false, None, "Automatic Relink")?;
         s.relink_auto.before = before;
     }
     for (id, list) in o.ambiguous {

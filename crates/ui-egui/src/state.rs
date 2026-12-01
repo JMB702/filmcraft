@@ -525,6 +525,9 @@ pub struct UiState {
     /// Text panel: active tab ("Transcript" / "Captions" / "Graphics").
     #[serde(default = "captions_tab")]
     pub text_tab: String,
+    /// Script panel: selected document, lined rows, take and in-progress text edits.
+    #[serde(default)]
+    pub script: crate::panels::script::ScriptUi,
     /// Text panel: caption search filter.
     #[serde(default)]
     pub caption_search: String,
@@ -763,6 +766,8 @@ pub struct LinkMediaDraft {
     pub message: String,
     /// The item whose candidates were last filled in from the automatic search.
     pub prefilled: Option<u64>,
+    /// Original `media.relink` request awaiting explicit review of Script marks.
+    pub pending_script_mark_relink: Option<serde_json::Value>,
 }
 
 impl Default for LinkMediaDraft {
@@ -784,6 +789,7 @@ impl Default for LinkMediaDraft {
             skipped: vec![],
             message: String::new(),
             prefilled: None,
+            pending_script_mark_relink: None,
         }
     }
 }
@@ -1053,6 +1059,7 @@ impl Default for UiState {
             tts: Default::default(),
             export: Default::default(),
             text_tab: captions_tab(),
+            script: Default::default(),
             caption_search: String::new(),
             transcript_sel: None,
             transcript_search: String::new(),
