@@ -926,13 +926,16 @@ pub fn sequence_tabs(ui: &mut egui::Ui, strip: Rect, seqs: &SeqTabs, t: &Tokens,
         let delta = crate::panels::timeline::wheel_input(ui.ctx()).delta;
         scroll -= if delta.x.abs() > delta.y.abs() { delta.x } else { delta.y };
     }
-    // Another sequence shown (a click, the list, a command): its tab scrolls into view.
-    if ui.ctx().data(|d| d.get_temp::<Option<u64>>(shown_id)) != Some(seqs.active)
+    // Another sequence shown (a click, the list, a command), or the strip or its tabs resized (the
+    // header settles its width over the first passes, a panel resizes, a sequence opens or is
+    // renamed): the shown tab scrolls into view.
+    let shown = (seqs.active, view.width().round() as i32, total.round() as i32);
+    if ui.ctx().data(|d| d.get_temp::<(Option<u64>, i32, i32)>(shown_id)) != Some(shown)
         && let (Some(&from), Some(&w)) = (starts.get(active_at), widths.get(active_at))
     {
         let (from, to) = (from - DocumentTab::STRIP_INSET, from + w + DocumentTab::GAP);
         scroll = scroll.min(from).max(to - view.width());
-        ui.ctx().data_mut(|d| d.insert_temp(shown_id, seqs.active));
+        ui.ctx().data_mut(|d| d.insert_temp(shown_id, shown));
     }
     let scroll = scroll.clamp(0.0, max_scroll);
     ui.ctx().data_mut(|d| d.insert_temp(scroll_id, scroll));
