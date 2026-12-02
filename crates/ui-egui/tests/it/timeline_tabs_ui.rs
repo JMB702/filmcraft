@@ -181,6 +181,55 @@ fn tabs_that_do_not_fit_are_reached_through_a_list() {
     assert!(!d.has(&format!("timeline.tabs.list.{last}")));
 }
 
+// Fork: the Timeline's own panel tab stays at the left of its header and the sequence tabs run
+// right after it, not before it with the Timeline tab pushed to the far right.
+#[test]
+fn the_timeline_tab_comes_before_its_sequence_tabs() {
+    let mut d = Driver::new();
+    let main = d.active();
+    let b = d.new_sequence("B");
+    let panel = d.rect("panel.tab.Timeline").unwrap();
+    let first = d.rect(&format!("timeline.tab.{main}")).unwrap();
+    let second = d.rect(&format!("timeline.tab.{b}")).unwrap();
+    assert!(panel[0] + panel[2] <= first[0] + 0.5, "the Timeline tab {panel:?} is left of the first sequence tab {first:?}");
+    assert!(first[0] - (panel[0] + panel[2]) < 40.0, "the sequence tabs follow the Timeline tab: {panel:?}, {first:?}");
+    assert!(first[0] + first[2] <= second[0] + 0.5, "the sequences keep their order: {first:?}, {second:?}");
+}
+
+// Fork: sequence tabs that don't fit scroll: the wheel over the strip moves them left and right,
+// without showing another sequence, so every tab is reached without the » list.
+#[test]
+fn the_wheel_scrolls_tabs_that_do_not_fit() {
+    let mut d = Driver::new();
+    let main = d.active();
+    let mut last = main;
+    for i in 0..24 {
+        last = d.new_sequence(&format!("A sequence with a long name {i:02}"));
+    }
+    d.show(main);
+    assert!(d.has(&format!("timeline.tab.{main}")) && !d.has(&format!("timeline.tab.{last}")), "the first tab shows, the last is scrolled out");
+    let tab = d.rect(&format!("timeline.tab.{main}")).unwrap();
+    for _ in 0..60 {
+        d.ok("ui.scroll", json!({"x": tab[0] + 20.0, "y": tab[1] + tab[3] / 2.0, "dx": 0.0, "dy": -400.0}));
+        d.frames(1);
+    }
+    d.frames(2);
+    assert!(d.has(&format!("timeline.tab.{last}")) && !d.has(&format!("timeline.tab.{main}")), "scrolled down to the last tab");
+    assert_eq!(d.active(), main, "scrolling shows no other sequence");
+    let strip = d.rect("panel.Timeline").unwrap();
+    let end = d.rect(&format!("timeline.tab.{last}")).unwrap();
+    assert!(end[0] + end[2] <= strip[0] + strip[2], "the last tab ends inside the panel: {end:?} in {strip:?}");
+    // a click on it shows it; scrolling back up reaches the first again
+    d.click(&format!("timeline.tab.{last}"));
+    assert_eq!(d.active(), last);
+    for _ in 0..60 {
+        d.ok("ui.scroll", json!({"x": end[0] + 20.0, "y": end[1] + end[3] / 2.0, "dx": 0.0, "dy": 400.0}));
+        d.frames(1);
+    }
+    d.frames(2);
+    assert!(d.has(&format!("timeline.tab.{main}")), "scrolled back to the first tab");
+}
+
 #[test]
 fn a_reopened_project_shows_its_tabs_as_they_were_left() {
     let dir = std::env::temp_dir().join(format!("filmcraft-tabs-ui-{}", std::process::id()));

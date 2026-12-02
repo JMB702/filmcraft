@@ -720,15 +720,29 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
         }
     }
 
+    /// Fork: while the Timeline shows sequences, its header follows the group's own tabs, so the
+    /// Timeline tab stays at the left and its sequence tabs run after it (upstream draws them first
+    /// and pushes the Timeline tab to the far right).
+    fn header_after_tabs(&mut self, panels: &[PanelKind], active: usize) -> bool {
+        panels.get(active) == Some(&PanelKind::Timeline) && !self.seqs.open.is_empty()
+    }
+
     /// The Timeline's sequence tabs while the Timeline is shown, then the ≡ panel menu of the
-    /// group's shown panel. The sequence tabs take at most two thirds of the room, so the group's
-    /// own tabs keep some; past that they scroll into their » list.
+    /// group's shown panel. Fork: the sequence tabs follow the group's tabs and take the rest of
+    /// the row; tabs that don't fit scroll left and right (`dock::sequence_tabs`).
     fn group_header(&mut self, panels: &[PanelKind], active: usize, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
         let Some(active) = panels.get(active).copied() else { return };
         crate::framework::app_style(ui);
         let t = self.tokens;
         let sequences = active == PanelKind::Timeline && !self.seqs.open.is_empty();
-        let width = if sequences { (self.seq_width + MENU_W).min(ui.available_width() * 2.0 / 3.0).max(MENU_W) } else { MENU_W };
+        let room = ui.available_width();
+        let width = if !sequences {
+            MENU_W
+        } else if room.is_finite() {
+            room.max(MENU_W)
+        } else {
+            self.seq_width + MENU_W
+        };
         let (header, _) = ui.allocate_exact_size(vec2(width, t.tab_h), Sense::hover());
         // A sizing pass only measures the header: its widgets and their elements are the shown pass's.
         if ui.is_sizing_pass() {

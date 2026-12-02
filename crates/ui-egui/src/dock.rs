@@ -903,27 +903,43 @@ pub fn sequence_tabs_width(ui: &egui::Ui, seqs: &SeqTabs) -> f32 {
 }
 
 /// Draw the Timeline panel's sequence tabs in `strip`: one tab per open sequence, × on the active
-/// one, drag to reorder, middle-click to close, the wheel to step through them, and a » list
-/// when they don't fit.
+/// one, drag to reorder, middle-click to close, and a » list when they don't fit. Tabs that don't
+/// fit scroll: the wheel or a sideways swipe over the strip moves them left and right, and the
+/// strip scrolls the shown sequence's tab into view when another sequence is shown.
 pub fn sequence_tabs(ui: &mut egui::Ui, strip: Rect, seqs: &SeqTabs, t: &Tokens, reg: &mut crate::automation::Registry) -> Vec<SeqAction> {
     let mut actions = Vec::new();
-    let painter = ui.painter_at(strip);
     let active_at = seqs.open.iter().position(|(id, _)| seqs.active == Some(*id)).unwrap_or(0);
-    // Which tabs fit. The active tab is always shown: tabs before it are left out until it
-    // fits, then as many after it as there is room for. The » list reaches the rest.
     let widths = sequence_widths(ui, seqs);
-    let span = |from: usize, to: usize| widths.get(from..=to).map_or(0.0, |w| w.iter().sum::<f32>() + DocumentTab::GAP * w.len() as f32);
-    let room = strip.width() - DocumentTab::STRIP_INSET;
-    let all_fit = span(0, seqs.open.len().saturating_sub(1)) <= room;
-    let room = if all_fit { room } else { room - 24.0 };
-    let mut first = 0;
-    while first < active_at && span(first, active_at) > room {
-        first += 1;
+    // Each tab's start from the strip's start edge, before scrolling.
+    let starts: Vec<f32> = widths.iter().scan(DocumentTab::STRIP_INSET, |at, w| Some(std::mem::replace(at, *at + w + DocumentTab::GAP))).collect();
+    let total = widths.iter().map(|w| w + DocumentTab::GAP).sum::<f32>() + DocumentTab::STRIP_INSET;
+    let all_fit = total <= strip.width();
+    // The room the tabs scroll in: the strip, less the » button when they don't all fit.
+    let view = if all_fit { strip } else { Rect::from_min_max(strip.min, pos2(strip.max.x - 24.0, strip.max.y)) };
+    let painter = ui.painter_at(view);
+    let max_scroll = (total - view.width()).max(0.0);
+    let scroll_id = egui::Id::unique("timeline-tab-scroll");
+    let shown_id = egui::Id::unique("timeline-tab-scroll-shown");
+    let mut scroll = ui.ctx().data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0);
+    // The wheel or a swipe over the strip scrolls it: down or left moves on to later tabs.
+    if ui.rect_contains_pointer(strip) {
+        let delta = crate::panels::timeline::wheel_input(ui.ctx()).delta;
+        scroll -= if delta.x.abs() > delta.y.abs() { delta.x } else { delta.y };
     }
-    let mut last = active_at.max(first);
-    while last + 1 < seqs.open.len() && span(first, last + 1) <= room {
-        last += 1;
+    // Another sequence shown (a click, the list, a command): its tab scrolls into view.
+    if ui.ctx().data(|d| d.get_temp::<Option<u64>>(shown_id)) != Some(seqs.active)
+        && let (Some(&from), Some(&w)) = (starts.get(active_at), widths.get(active_at))
+    {
+        let (from, to) = (from - DocumentTab::STRIP_INSET, from + w + DocumentTab::GAP);
+        scroll = scroll.min(from).max(to - view.width());
+        ui.ctx().data_mut(|d| d.insert_temp(shown_id, seqs.active));
     }
+    let scroll = scroll.clamp(0.0, max_scroll);
+    ui.ctx().data_mut(|d| d.insert_temp(scroll_id, scroll));
+    // The tabs at least partly in view: a contiguous run, `first` to `last`.
+    let in_view = |i: usize| starts[i] - scroll < view.width() && starts[i] + widths[i] - scroll > 0.0;
+    let first = (0..seqs.open.len()).find(|&i| in_view(i)).unwrap_or(0);
+    let last = (first..seqs.open.len()).take_while(|&i| in_view(i)).last().unwrap_or(first);
     let list_id = egui::Id::unique("timeline-tab-list");
     let more = (!all_fit).then(|| Rect::from_min_size(pos2(strip.max.x - 22.0, strip.center().y - 10.0), vec2(18.0, 20.0)));
     let mut list_opened = false;
@@ -931,38 +947,27 @@ pub fn sequence_tabs(ui: &mut egui::Ui, strip: Rect, seqs: &SeqTabs, t: &Tokens,
         let resp = ui.interact(r, egui::Id::unique("timeline-tab-overflow"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), "more tabs"));
         reg.add_response("timeline.tabs.more", &resp, "more tabs");
+        let more_painter = ui.painter_at(strip);
         let c = if resp.hovered() { t.tab_text_active } else { t.tab_text };
-        icons::paint(&painter, r.shrink(4.0).translate(vec2(-2.0, 0.0)), Icon::ChevronRight, c);
-        icons::paint(&painter, r.shrink(4.0).translate(vec2(2.0, 0.0)), Icon::ChevronRight, c);
-        paint_widget_focus(&painter, &resp, t);
+        icons::paint(&more_painter, r.shrink(4.0).translate(vec2(-2.0, 0.0)), Icon::ChevronRight, c);
+        icons::paint(&more_painter, r.shrink(4.0).translate(vec2(2.0, 0.0)), Icon::ChevronRight, c);
+        paint_widget_focus(&more_painter, &resp, t);
         if resp.clicked() {
             let open = ui.ctx().data(|d| d.get_temp::<bool>(list_id)).unwrap_or(false);
             ui.ctx().data_mut(|d| d.insert_temp(list_id, !open));
             list_opened = !open;
         }
     }
-    // The wheel over the strip steps through the tabs: down = next, up = previous, one tab per
-    // notch (trackpad scrolling adds up to a notch first), stopping at the ends.
-    let wheel_id = egui::Id::unique("timeline-tab-wheel");
-    if ui.rect_contains_pointer(strip) && !seqs.open.is_empty() {
-        const NOTCH: f32 = 40.0;
-        let total = ui.ctx().data(|d| d.get_temp::<f32>(wheel_id)).unwrap_or(0.0) + crate::panels::timeline::wheel_input(ui.ctx()).delta.y;
-        let steps = (total / NOTCH).trunc();
-        ui.ctx().data_mut(|d| d.insert_temp(wheel_id, total - steps * NOTCH));
-        let to = (active_at as i64).saturating_sub(steps as i64).clamp(0, seqs.open.len() as i64 - 1) as usize;
-        if let Some((id, _)) = seqs.open.get(to).filter(|_| to != active_at) {
-            actions.push(SeqAction::Open(*id));
-        }
-    } else {
-        ui.ctx().data_mut(|d| d.remove::<f32>(wheel_id));
-    }
-    let mut x = strip.min.x + DocumentTab::STRIP_INSET;
     let mut tab_responses = Vec::new();
+    // A tab half scrolled out answers only on its part in view, so it takes no click from the
+    // panel tab before the strip or the » button after it.
+    let clip = ui.clip_rect();
+    ui.set_clip_rect(view.intersect(clip));
     for (i, (id, name)) in seqs.open.iter().enumerate().take(last + 1).skip(first) {
         let is_active = seqs.active == Some(*id);
         let tab = DocumentTab::new(&painter, name, is_active, true);
         let w = widths.get(i).copied().unwrap_or(0.0);
-        let tab_rect = Rect::from_min_size(pos2(x, strip.min.y), vec2(w, strip.height()));
+        let tab_rect = Rect::from_min_size(pos2(view.min.x + starts[i] - scroll, strip.min.y), vec2(w, strip.height()));
         // a sequence tab keeps its identity when the tabs are reordered under the pointer
         let resp = ui.interact(tab_rect, egui::Id::unique(("tab-seq", *id)), Sense::click_and_drag());
         reg.add_response(&format!("timeline.tab.{id}"), &resp, name);
@@ -991,8 +996,8 @@ pub fn sequence_tabs(ui: &mut egui::Ui, strip: Rect, seqs: &SeqTabs, t: &Tokens,
             actions.push(SeqAction::Menu(*id, pos2((at.x * ppp).round() / ppp, ((at.y * ppp).floor() + 1.0) / ppp)));
         }
         tab_responses.push(resp);
-        x += w + DocumentTab::GAP;
     }
+    ui.set_clip_rect(clip);
     if let Some((from, to)) = document_tab_drag(&tab_responses, first)
         && let Some((id, _)) = seqs.open.get(from)
     {
