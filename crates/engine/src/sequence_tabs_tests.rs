@@ -227,3 +227,56 @@ fn the_view_of_a_deleted_sequence_is_forgotten() {
     assert_eq!(s.project_view().open_sequences, [main, c]);
     assert!(!s.project_view().playheads.contains_key(&b));
 }
+
+// Fork: agents list and close tabs without looking at the screen.
+#[test]
+fn list_open_gives_the_tabs_in_order_with_the_shown_one_marked() {
+    let (mut s, [main, b, c]) = three_tabs();
+    s.execute("sequence.moveTab", json!({"item": c.0, "index": 0})).unwrap();
+    let listed = s.execute("sequence.listOpen", json!({})).unwrap();
+    assert_eq!(listed["active"], json!(c.0));
+    let tabs = listed["tabs"].as_array().unwrap();
+    let order: Vec<u64> = tabs.iter().map(|t| t["item"].as_u64().unwrap()).collect();
+    assert_eq!(order, [c.0, main.0, b.0]);
+    assert_eq!(tabs[0], json!({"index": 0, "item": c.0, "name": "C", "active": true}));
+    assert_eq!(tabs[2]["active"], json!(false));
+    // the same list is in project.inspect, and listing changes nothing
+    assert_eq!(s.execute("project.inspect", json!({})).unwrap()["openSequences"], listed["tabs"]);
+    assert_eq!(s.state.open_sequences, [c, main, b]);
+}
+
+#[test]
+fn close_says_whether_a_tab_was_closed() {
+    let (mut s, [main, b, c]) = three_tabs();
+    assert_eq!(s.execute("sequence.close", json!({"item": b.0})).unwrap(), json!({"closed": true, "item": b.0, "active": c.0}));
+    assert_eq!(s.execute("sequence.close", json!({"item": b.0})).unwrap(), json!({"closed": false, "item": b.0, "active": c.0}));
+    // closing the shown tab shows the last one left
+    assert_eq!(s.execute("sequence.close", json!({})).unwrap(), json!({"closed": true, "item": c.0, "active": main.0}));
+    assert_eq!(s.state.open_sequences, [main]);
+}
+
+#[test]
+fn close_items_closes_several_tabs_in_one_action() {
+    let (mut s, [main, b, c]) = three_tabs();
+    s.execute("sequence.close", json!({"item": b.0})).unwrap();
+    let out = s.execute("sequence.close", json!({"items": [c.0, b.0]})).unwrap();
+    assert_eq!(out, json!({"closed": 1, "items": [c.0], "notOpen": [b.0], "active": main.0}));
+    assert_eq!((s.state.open_sequences.clone(), s.state.active_sequence), (vec![main], Some(main)));
+    assert!(s.execute("sequence.close", json!({"items": []})).is_err(), "an empty list is an error");
+    assert!(s.execute("sequence.close", json!({"items": ["x"]})).is_err(), "so is a list of non-ids");
+}
+
+#[test]
+fn close_others_keeps_the_listed_tabs_in_their_order() {
+    let (mut s, [main, b, c]) = three_tabs();
+    // the shown tab is not kept: the first kept tab is shown
+    assert_eq!(s.execute("sequence.closeOthers", json!({"keep": [b.0, main.0]})).unwrap(), json!({"closed": 1, "active": main.0}));
+    assert_eq!((s.state.open_sequences.clone(), s.state.active_sequence), (vec![main, b], Some(main)));
+    // a kept tab that is not open is an error and changes nothing
+    assert!(s.execute("sequence.closeOthers", json!({"keep": [c.0]})).is_err());
+    assert_eq!(s.state.open_sequences, [main, b]);
+    // `item` picks which kept tab is shown
+    let (mut s, [main, b, _]) = three_tabs();
+    s.execute("sequence.closeOthers", json!({"keep": [main.0, b.0], "item": b.0})).unwrap();
+    assert_eq!((s.state.open_sequences.clone(), s.state.active_sequence), (vec![main, b], Some(b)));
+}

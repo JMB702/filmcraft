@@ -2840,15 +2840,51 @@ fn build() -> Vec<CommandSpec> {
             s.events.push(crate::Event::OpenSequence(id));
             Ok(Value::Null)
         }),
-        cmd!("sequence.close", "Close Sequence", [], None, r#"{"item":id?}"#, has_seq, |s, p| {
-            let id = item_p(p, "item").or(s.state.active_sequence).ok_or(EngineError::NoSequence)?;
-            s.state.open_sequences.retain(|x| *x != id);
-            if s.state.active_sequence == Some(id) {
+        // Fork: says whether a tab was closed (`{"closed": bool}`), and `items` closes several tabs in
+        // one action (`{"closed": n, "items": [...], "notOpen": [...]}`); both name the tab shown after.
+        cmd!("sequence.close", "Close Sequence", [], None, r#"{"item":id?,"items":[id]?}"#, has_seq, |s, p| {
+            let many = tab_ids_p(p, "items", "sequence.close")?;
+            let ids = match &many {
+                Some(ids) => ids.clone(),
+                None => vec![item_p(p, "item").or(s.state.active_sequence).ok_or(EngineError::NoSequence)?],
+            };
+            let (closed, not_open): (Vec<ItemId>, Vec<ItemId>) = ids.iter().copied().partition(|id| s.state.open_sequences.contains(id));
+            s.state.open_sequences.retain(|x| !closed.contains(x));
+            if s.state.active_sequence.is_some_and(|active| closed.contains(&active)) {
                 s.state.active_sequence = s.state.open_sequences.last().copied();
             }
-            Ok(Value::Null)
+            let active = s.state.active_sequence.map(|a| a.0);
+            Ok(match many {
+                Some(_) => json!({
+                    "closed": closed.len(),
+                    "items": closed.iter().map(|i| i.0).collect::<Vec<_>>(),
+                    "notOpen": not_open.iter().map(|i| i.0).collect::<Vec<_>>(),
+                    "active": active,
+                }),
+                None => json!({"closed": !closed.is_empty(), "item": ids[0].0, "active": active}),
+            })
         }),
-        cmd!("sequence.closeOthers", "Close Other Timeline Panels", [], None, r#"{"item":id?}"#, has_seq, |s, p| {
+        // Fork: `keep` keeps several tabs, in their order; the shown tab stays if kept, else `item`
+        // (when kept) or the first kept tab is shown.
+        cmd!("sequence.closeOthers", "Close Other Timeline Panels", [], None, r#"{"item":id?,"keep":[id]?}"#, has_seq, |s, p| {
+            if let Some(keep) = tab_ids_p(p, "keep", "sequence.closeOthers")? {
+                let missing: Vec<u64> = keep.iter().filter(|k| !s.state.open_sequences.contains(k)).map(|k| k.0).collect();
+                if !missing.is_empty() {
+                    return Err(bad("sequence.closeOthers", format!("not open: {missing:?}")));
+                }
+                let before = s.state.open_sequences.len();
+                s.state.open_sequences.retain(|x| keep.contains(x));
+                let closed = before - s.state.open_sequences.len();
+                if !s.state.active_sequence.is_some_and(|active| keep.contains(&active)) {
+                    let show = item_p(p, "item").filter(|i| keep.contains(i)).or_else(|| s.state.open_sequences.first().copied());
+                    if let Some(id) = show {
+                        s.state.active_sequence = Some(id);
+                        s.state.selection.clear();
+                        s.events.push(crate::Event::OpenSequence(id));
+                    }
+                }
+                return Ok(json!({"closed": closed, "active": s.state.active_sequence.map(|a| a.0)}));
+            }
             let id = item_p(p, "item").or(s.state.active_sequence).ok_or(EngineError::NoSequence)?;
             if !s.state.open_sequences.contains(&id) {
                 return Err(bad("sequence.closeOthers", "that sequence is not open"));
@@ -4450,6 +4486,9 @@ fn build() -> Vec<CommandSpec> {
             ))
         }),
         query!("project.inspect", "Inspect Project", "{}", |s, _| Ok(crate::commands::inspect_project(s))),
+        // Fork: the Timeline's open sequence tabs in tab order, so agents manage tabs without
+        // looking at the screen. FilmCraft has one Timeline panel; every tab is in it.
+        query!("sequence.listOpen", "List Open Sequence Tabs", "{}", |s, _| Ok(json!({"tabs": open_tabs(s), "active": s.state.active_sequence.map(|a| a.0)}))),
         query!("sequence.inspect", "Inspect Sequence", r#"{"item":id?}"#, |s, p| {
             let id = item_p(p, "item").or(s.state.active_sequence).ok_or(EngineError::NoSequence)?;
             let q = s.project.sequence(id).ok_or(EngineError::NoSequence)?;
@@ -5515,6 +5554,34 @@ pub fn preview_transition(s: &Session, p: &Value, kind: TrackKind) -> Result<(Tr
 }
 
 /// JSON description of the project (bins, items) for agents.
+/// The Timeline's open sequence tabs in tab order: index, item id, name, and whether it is shown.
+fn open_tabs(s: &Session) -> Vec<Value> {
+    s.state
+        .open_sequences
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            json!({
+                "index": index,
+                "item": id.0,
+                "name": s.project.item(*id).map(|item| item.name.clone()),
+                "active": s.state.active_sequence == Some(*id),
+            })
+        })
+        .collect()
+}
+
+/// A list of sequence ids under `key`: `None` when the key is absent; an error when it is not a
+/// non-empty list of ids.
+fn tab_ids_p(p: &Value, key: &str, cmd: &str) -> Result<Option<Vec<ItemId>>> {
+    let Some(v) = p.get(key) else { return Ok(None) };
+    let list = v.as_array().filter(|a| !a.is_empty()).ok_or_else(|| bad(cmd, format!("`{key}` must be a non-empty list of item ids")))?;
+    list.iter()
+        .map(|x| x.as_u64().map(ItemId).ok_or_else(|| bad(cmd, format!("`{key}` must be a non-empty list of item ids"))))
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
 pub fn inspect_project(s: &Session) -> Value {
     let p = &s.project;
     fn bin(b: &filmcraft_project::Bin, p: &filmcraft_project::Project) -> Value {
@@ -5537,6 +5604,8 @@ pub fn inspect_project(s: &Session) -> Value {
         "revision": s.revision,
         "root": bin(&p.root, p),
         "activeSequence": s.state.active_sequence.map(|i| i.0),
+        // Fork: the Timeline's open sequence tabs, as `sequence.listOpen` lists them.
+        "openSequences": open_tabs(s),
         "sourceItem": s.state.source_item.map(|i| i.0),
     })
 }

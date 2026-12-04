@@ -311,6 +311,20 @@ shows at once (`apps/filmcraft/src/live.rs`, `crates/automation/src/live.rs`).
 - `file.saveConflictCopy {path?, reload?=true}` → `{copy, reloaded}`: write this version beside the
   project as `<name> (my changes YYYY-MM-DD HHMMSS).fcproj`, then reload the file's version.
 
+### Sequence tabs (fork)
+The Timeline is one panel; every open sequence is a tab in it. An agent manages the tabs with these
+alone, with no need to look at the screen:
+- `sequence.listOpen` → `{tabs: [{index, item, name, active}], active}`: the open tabs in tab order,
+  the shown one marked. Read-only. `project.inspect` carries the same list as `openSequences`.
+- `sequence.open {item}` opens a sequence's tab (at the end) and shows it.
+- `sequence.close {item?}` → `{closed: bool, item, active}`: `closed` is false when that sequence
+  had no tab. Without `item` it closes the shown tab. Closing the shown tab shows the last tab left.
+- `sequence.close {items: [id]}` → `{closed: n, items, notOpen, active}`: several tabs in one action.
+- `sequence.closeOthers {item?}` → `{closed}` keeps one tab; `{keep: [id], item?}` →
+  `{closed, active}` keeps several in their order (each must be open). The shown tab stays if
+  kept, else `item` (when kept) or the first kept tab is shown.
+- `sequence.moveTab {item?, index}` → `{index}` moves a tab; past the end is the end.
+
 The app checks its project file every 2 seconds (a small thread watches its size and modification
 time, so a hidden, minimized or covered window notices too), when its window gains focus, and
 before it answers any control request, so a tool that just wrote the file never reads the old
