@@ -368,10 +368,15 @@ fn wheel_scroll(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, layout: &
     //   Option + wheel   zoom about the pointer
     // Settings ▸ Timeline ▸ Timeline Mouse Scrolling "Horizontal" swaps the first two. A sideways
     // gesture (trackpad swipe, tilt wheel, Shift + wheel) always scrolls sideways; a pinch zooms.
+    // Fork: right after Zoom to Sequence the wheel is held until it rests (`TlState::hold_wheel`).
+    let wheel = wheel_input(&ctx);
+    if app.tl.wheel_held(&ctx, wheel.delta != egui::Vec2::ZERO || (wheel.pinch - 1.0).abs() > 1e-4) {
+        return;
+    }
     if ui.rect_contains_pointer(rect)
         && let Some(p) = ctx.pointer_hover_pos()
     {
-        let w = wheel_input(&ctx);
+        let w = wheel;
         if (w.pinch - 1.0).abs() > 1e-4 || (w.alt && w.delta.y != 0.0) {
             let f = if (w.pinch - 1.0).abs() > 1e-4 { w.pinch as f64 } else { (1.0_f64 + w.delta.y as f64 * 0.01).clamp(0.5, 2.0) };
             let anchor_t = layout.tick_at(p.x).seconds();

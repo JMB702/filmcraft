@@ -211,13 +211,46 @@ pub struct TimelineView {
     /// fits again, unless the zoom was changed in between.
     #[serde(skip)]
     pub fit_empty: Option<f64>,
+    /// Fork: the zoom and scroll Zoom to Sequence (\) left, so pressing it again while the
+    /// sequence still shows fitted goes back to them, as in Premiere.
+    #[serde(skip)]
+    pub zoom_back: Option<ZoomBack>,
     /// Audio tracks showing track keyframes instead of clip keyframes: track id → lane
     /// (`volume`, `pan`, `mute`, `send.<i>.level`, `fx.<slot>.<param>`).
     #[serde(default)]
     pub track_lanes: std::collections::BTreeMap<u64, String>,
 }
 
+/// Fork: where Zoom to Sequence goes back to (`TimelineView::zoom_back`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoomBack {
+    /// The sequence it was fitted in: another sequence's tab does not go back to it.
+    pub seq: filmcraft_project::ItemId,
+    /// The zoom and scroll before the fit.
+    pub pps: f64,
+    pub scroll: f64,
+    /// The zoom the fit gave, once applied: the view is still fitted while it shows that zoom
+    /// from the start.
+    pub fitted: Option<f64>,
+}
+
 impl TimelineView {
+    /// Fork: Zoom to Sequence (\) toggles. From a fitted view it goes back to the zoom and
+    /// scroll before the fit; otherwise it remembers them and fits the whole sequence, from its
+    /// start to its end.
+    pub fn toggle_zoom_to_sequence(&mut self, seq: Option<filmcraft_project::ItemId>) {
+        let fitted = |back: &ZoomBack| {
+            Some(back.seq) == seq && back.fitted.is_some_and(|pps| (self.target_pps - pps).abs() <= pps * 1e-3 && self.target_scroll.abs() < 1e-6)
+        };
+        match self.zoom_back.take().filter(fitted) {
+            Some(back) => (self.target_pps, self.target_scroll) = (back.pps, back.scroll),
+            None => {
+                self.zoom_back = seq.map(|seq| ZoomBack { seq, pps: self.target_pps, scroll: self.target_scroll, fitted: None });
+                self.fit_pending = true;
+            }
+        }
+    }
+
     /// The zoom / scroll animation is still running (element rects are moving).
     pub fn animating(&self) -> bool {
         self.pps != self.target_pps || self.scroll != self.target_scroll
@@ -246,6 +279,7 @@ impl Default for TimelineView {
             fit_pending: true,
             seen_playhead: None,
             fit_empty: None,
+            zoom_back: None,
             track_lanes: Default::default(),
         }
     }

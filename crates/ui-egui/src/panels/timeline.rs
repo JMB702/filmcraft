@@ -110,6 +110,10 @@ pub struct TlState {
     /// display gain: scanning the whole source per clip per frame cost more than drawing.
     peak_max: HashMap<PeakKey, (usize, f32)>,
     zoom_anchor: Option<(f64, f32)>,
+    /// Fork: wheel input over the Timeline is ignored until the wheel rests: the time the last
+    /// ignored wheel event arrived, or the hold began. Set by Zoom to Sequence, so
+    /// the momentum of a trackpad scroll or zoom just before does not move the view it set.
+    wheel_hold: Option<f64>,
     /// The zoom (points a second) the video thumbnails are laid out at while the view is zooming (#1094).
     thumb_pps: Option<f64>,
     /// Show Duplicate Frame Markers: the markers of a sequence, with the session revision, the
@@ -120,7 +124,40 @@ pub struct TlState {
     duplicates_done: Arc<Mutex<Option<(DuplicatesKey, DuplicateMarkers)>>>,
 }
 
+/// Fork: how long the wheel rests before the Timeline takes wheel input again after Zoom to
+/// Sequence: longer than the gap between a trackpad's momentum events, shorter than a person's
+/// pause before a deliberate scroll.
+pub(crate) const WHEEL_REST: f64 = 0.25;
+
 impl TlState {
+    /// Fork: ends the anchor of a zoom about the pointer that is still easing, so a zoom set
+    /// outright (Zoom to Sequence and back) is not pulled toward it.
+    pub(crate) fn end_zoom_anchor(&mut self) {
+        self.zoom_anchor = None;
+    }
+
+    /// Fork: ignore wheel input over the Timeline until the wheel has rested for a moment
+    /// ([`WHEEL_REST`] seconds).
+    pub(crate) fn hold_wheel(&mut self, ctx: &egui::Context) {
+        self.wheel_hold = Some(ctx.input(|i| i.time));
+    }
+
+    /// Whether wheel input this pass is held back (see [`hold_wheel`](Self::hold_wheel)).
+    pub(crate) fn wheel_held(&mut self, ctx: &egui::Context, moving: bool) -> bool {
+        let Some(last) = self.wheel_hold else { return false };
+        let now = ctx.input(|i| i.time);
+        if moving {
+            self.wheel_hold = Some(now);
+            return true;
+        }
+        if now - last >= WHEEL_REST {
+            self.wheel_hold = None;
+            return false;
+        }
+        ctx.request_repaint();
+        true
+    }
+
     /// Forget cached waveform peaks: they are keyed by item id, and ids repeat across projects
     /// (opening another project would otherwise show the old project's waveforms). Peak jobs
     /// still running finish into the old maps and are dropped.
@@ -512,6 +549,13 @@ fn animate_view(app: &mut FilmcraftApp, ctx: &egui::Context, content: Rect, seq_
             v.target_scroll = 0.0;
             v.fit_pending = false;
             v.fit_empty = empty.then_some(v.target_pps);
+            if let Some(back) = v.zoom_back.as_mut().filter(|back| back.seq == seq_id && back.fitted.is_none()) {
+                back.fitted = Some(v.target_pps);
+            }
+            // Fork: a fit shows the sequence from its start. The anchor of a zoom still easing (a
+            // pinch, Option + wheel, the Zoom tool) would hold its point under the pointer and pull
+            // the scroll off the start, so the fit ends it.
+            app.tl.zoom_anchor = None;
         }
         // however the zoom was set (wheel, keys, the bar, a script), zooming out stops at the extent
         let floor = min_pps(seq.duration().seconds(), content.width());

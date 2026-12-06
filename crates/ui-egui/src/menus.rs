@@ -644,7 +644,10 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
             return Ok(Value::Null);
         }
         "view.zoomToSequence" => {
-            app.ui.timeline.fit_pending = true;
+            // Fork: toggles between the whole sequence and the zoom before it (state.rs).
+            app.ui.timeline.toggle_zoom_to_sequence(app.session.state.active_sequence);
+            app.tl.end_zoom_anchor();
+            app.tl.hold_wheel(ctx);
             return Ok(Value::Null);
         }
         // the whole interface back to Settings ▸ Appearance ▸ UI Scale, after Ctrl+Plus or a mouse

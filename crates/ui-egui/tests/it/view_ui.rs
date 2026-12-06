@@ -21,6 +21,11 @@ impl Driver {
         let (harness, tx) = launch(demo_session(), with_shots(builder()));
         start(Driver { harness, tx, pointer: egui::Pos2::ZERO })
     }
+    /// The demo project with frames 1/60 s apart, as on a display (for input that depends on time).
+    fn demo_at_60fps() -> Self {
+        let (harness, tx) = launch(demo_session(), builder().with_step_dt(1.0 / 60.0));
+        start(Driver { harness, tx, pointer: egui::Pos2::ZERO })
+    }
     fn menu(&mut self, id: &str) -> Value {
         self.menu_settle(id, 2)
     }
@@ -853,4 +858,103 @@ fn elements_answer_promptly_once_the_timeline_is_at_rest() {
         let n = elements_latency(&mut d);
         assert!(n <= 3, "ui.elements took {n} frames at rest after zooming to {pps} px/s");
     }
+}
+
+/// The Timeline's (zoom, scroll) targets and what it shows now.
+fn timeline_view(d: &mut Driver) -> (f64, f64, f64, f64) {
+    let v = &d.app().ui.timeline;
+    (v.target_pps, v.target_scroll, v.pps, v.scroll)
+}
+
+/// Option + wheel over the Timeline's tracks at `fx` of their width: zooms in about the pointer.
+fn zoom_in_at(d: &mut Driver, fx: f64, notches: usize) {
+    let r = d.rect("panel.Timeline");
+    let (x, y) = (r[0] + r[2] * fx, r[1] + r[3] * 0.6);
+    for _ in 0..notches {
+        d.ok("ui.scroll", json!({"x": x, "y": y, "dx": 0.0, "dy": 120.0, "alt": true}));
+    }
+}
+
+// Fork: Zoom to Sequence (\) shows the whole sequence from its start, also when pressed while a
+// zoom about the pointer is still easing: that zoom's anchor used to pull the view off the start.
+#[test]
+fn zoom_to_sequence_shows_the_sequence_from_its_start() {
+    let mut d = Driver::demo();
+    d.menu("view.zoomToSequence");
+    d.frames(60);
+    let (fit, scroll, ..) = timeline_view(&mut d);
+    assert!(scroll.abs() < 1e-9, "fitted from the start: scroll {scroll}");
+    zoom_in_at(&mut d, 0.7, 4);
+    assert!(timeline_view(&mut d).0 > fit * 1.5, "the wheel zoomed in");
+    // straight away, while the zoom is still easing
+    d.ok("ui.menu.invoke", json!({"id": "view.zoomToSequence"}));
+    d.frames(60);
+    let (pps, target_scroll, shown_pps, shown_scroll) = timeline_view(&mut d);
+    assert!((pps - fit).abs() <= fit * 1e-3 && (shown_pps - fit).abs() <= fit * 1e-3, "fitted again: {pps} / {shown_pps}, want {fit}");
+    assert!(target_scroll.abs() < 1e-9 && shown_scroll.abs() < 1e-9, "from the start: scroll {target_scroll} / {shown_scroll}");
+}
+
+// Fork: pressing Zoom to Sequence (\) again goes back to the zoom and scroll before it, as in
+// Premiere. A zoom changed after the fit is the one the next press keeps.
+#[test]
+fn zoom_to_sequence_again_goes_back_to_the_zoom_before() {
+    let mut d = Driver::demo();
+    d.menu("view.zoomToSequence");
+    d.frames(60);
+    let fit = timeline_view(&mut d).0;
+    zoom_in_at(&mut d, 0.6, 4);
+    d.frames(60);
+    let (zoomed, scrolled, ..) = timeline_view(&mut d);
+    assert!(zoomed > fit * 1.5 && scrolled > 0.0, "zoomed in and scrolled: {zoomed} {scrolled}");
+    d.menu("view.zoomToSequence");
+    d.frames(60);
+    let (pps, scroll, ..) = timeline_view(&mut d);
+    assert!((pps - fit).abs() <= fit * 1e-3 && scroll.abs() < 1e-9, "fitted: {pps} {scroll}");
+    d.menu("view.zoomToSequence");
+    d.frames(60);
+    let (pps, scroll, shown_pps, shown_scroll) = timeline_view(&mut d);
+    assert!((pps - zoomed).abs() <= zoomed * 1e-6 && (scroll - scrolled).abs() < 1e-6, "back to {zoomed} {scrolled}: {pps} {scroll}");
+    assert!((shown_pps - zoomed).abs() <= zoomed * 1e-3 && (shown_scroll - scrolled).abs() < 1e-3, "shown too: {shown_pps} {shown_scroll}");
+    // and the next press fits again
+    d.menu("view.zoomToSequence");
+    d.frames(60);
+    let (pps, scroll, ..) = timeline_view(&mut d);
+    assert!((pps - fit).abs() <= fit * 1e-3 && scroll.abs() < 1e-9, "fitted again: {pps} {scroll}");
+    // a zoom after the fit: the next press fits (it does not jump back), the one after returns
+    // to that zoom
+    zoom_in_at(&mut d, 0.3, 2);
+    d.frames(60);
+    let (second, second_scroll, ..) = timeline_view(&mut d);
+    d.menu("view.zoomToSequence");
+    d.frames(60);
+    assert!((timeline_view(&mut d).0 - fit).abs() <= fit * 1e-3, "fits from the new zoom");
+    d.menu("view.zoomToSequence");
+    d.frames(60);
+    let (pps, scroll, ..) = timeline_view(&mut d);
+    assert!((pps - second).abs() <= second * 1e-6 && (scroll - second_scroll).abs() < 1e-6, "back to the newer zoom");
+}
+
+// Fork: the momentum of a trackpad scroll just before Zoom to Sequence (\) keeps sending wheel
+// events for a moment; they do not move the fitted view off the start. Once the wheel has
+// rested, a scroll moves the view again.
+#[test]
+fn zoom_to_sequence_ignores_the_momentum_of_a_scroll_before_it() {
+    // frames 1/60 s apart: the usual 0.25 s step would make every event look like a fresh swipe
+    let mut d = Driver::demo_at_60fps();
+    zoom_in_at(&mut d, 0.5, 4);
+    d.frames(60);
+    d.ok("ui.menu.invoke", json!({"id": "view.zoomToSequence"}));
+    let r = d.rect("panel.Timeline");
+    let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.6);
+    // a sideways swipe's tail, an event every few frames
+    for _ in 0..10 {
+        d.ok("ui.scroll", json!({"x": x, "y": y, "dx": -60.0, "dy": 0.0}));
+    }
+    d.frames(60);
+    let (_, target_scroll, _, shown_scroll) = timeline_view(&mut d);
+    assert!(target_scroll.abs() < 1e-9 && shown_scroll.abs() < 1e-9, "still from the start: {target_scroll} / {shown_scroll}");
+    // the wheel has rested: a new swipe scrolls
+    d.ok("ui.scroll", json!({"x": x, "y": y, "dx": -60.0, "dy": 0.0}));
+    d.frames(30);
+    assert!(timeline_view(&mut d).1 > 0.0, "a scroll after the rest moves the view");
 }
