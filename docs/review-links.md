@@ -151,7 +151,12 @@ keyboard or jumps.) The comment time shows under the picture, not beside the tex
 link with `?debug` shows the viewport numbers, for diagnosing a phone. Wide screens and
 phones on their side put the comments beside the video. That choice comes from the page's size
 before the keyboard came up: on iOS the keyboard can shrink the page itself, and a portrait phone
-would otherwise read as one on its side. Edit opens your comment in place: the whole text in a
+would otherwise read as one on its side. In the upright page the picture with its transport
+and the comments share one scroller, and the picture block sticks to its top. An upright (or
+square) video is capped so a line of comments shows, and as the comments scroll it gives its
+height to them pixel for pixel, down to about a quarter of the screen; scrolled back to the top
+it is full size again. A wide video keeps its size. The comments' place in the scroller does not
+change while the picture shrinks, so they follow the finger at its own speed. Edit opens your comment in place: the whole text in a
 box that grows with it, the cursor at the end, Cancel and Save above it (Enter saves, Shift+Enter
 adds a line, Escape cancels). While it is open the composer steps aside so the box fits above the
 keyboard, and comments arriving meanwhile wait until it closes.

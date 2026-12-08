@@ -77,10 +77,14 @@ pub fn render(p: &PageInput) -> String {
     h.push_str("</head>\n<body>\n<header class=\"top\">\n<div class=\"title\">");
     h.push_str(&format!("<h1>{title}</h1><p class=\"sub\" id=\"count\">{count}</p></div>\n"));
     h.push_str("<button id=\"quality\" class=\"chip js\" type=\"button\" hidden aria-label=\"Video quality\">SD</button>\n</header>\n");
+    h.push_str("<div class=\"scroller\" id=\"scroller\">\n");
     match p.ready.first() {
         Some(first) => {
             let first = html_escape(first);
-            h.push_str("<div class=\"stage\" id=\"stage\">\n");
+            // the picture and its transport (`deck`) and the comments share one scroller in the
+            // scripted upright page, where an upright video shrinks as the comments scroll;
+            // everywhere else the two wrappers are `display: contents`
+            h.push_str("<div class=\"deck\" id=\"deck\">\n<div class=\"stage\" id=\"stage\">\n");
             h.push_str(&format!(
                 "<video id=\"video\" playsinline webkit-playsinline controls preload=\"metadata\" width=\"{}\" height=\"{}\" src=\"v/{first}.mp4#t=0.001\"></video>\n",
                 s.width.max(1),
@@ -98,7 +102,7 @@ pub fn render(p: &PageInput) -> String {
             h.push_str("<button id=\"back\" class=\"step\" type=\"button\" aria-label=\"Back one frame\"><span aria-hidden=\"true\">‹</span> 1f</button>\n");
             h.push_str("<button id=\"play\" class=\"ic pp\" type=\"button\" aria-label=\"Play\"></button>\n");
             h.push_str("<button id=\"fwd\" class=\"step\" type=\"button\" aria-label=\"Forward one frame\">1f <span aria-hidden=\"true\">›</span></button>\n");
-            h.push_str("<button id=\"fwd10\" class=\"step\" type=\"button\" aria-label=\"Forward 10 seconds\">10s <span aria-hidden=\"true\">»</span></button>\n</div>\n");
+            h.push_str("<button id=\"fwd10\" class=\"step\" type=\"button\" aria-label=\"Forward 10 seconds\">10s <span aria-hidden=\"true\">»</span></button>\n</div>\n</div>\n");
         }
         None => h.push_str("<div class=\"wait\" role=\"status\"><div class=\"spinner\" aria-hidden=\"true\"></div><p>Rendering the video…</p><p class=\"sub\">This page refreshes by itself.</p></div>\n"),
     }
@@ -114,7 +118,10 @@ pub fn render(p: &PageInput) -> String {
         ));
     }
     h.push_str("</ol>\n");
-    h.push_str(&format!("<p id=\"empty\" class=\"empty\"{}>Pause on a frame and say what you see.</p>\n</main>\n", if n == 0 { "" } else { " hidden" }));
+    h.push_str(&format!(
+        "<p id=\"empty\" class=\"empty\"{}>Pause on a frame and say what you see.</p>\n</main>\n</div>\n",
+        if n == 0 { "" } else { " hidden" }
+    ));
     if !p.ready.is_empty() {
         h.push_str("<form id=\"composer\" class=\"composer\" method=\"post\" action=\"comments\">\n");
         h.push_str("<div class=\"namerow\" id=\"namerow\"><input id=\"name\" name=\"name\" class=\"in\" placeholder=\"Your name\" maxlength=\"60\" autocomplete=\"name\" required enterkeyhint=\"next\"></div>\n");

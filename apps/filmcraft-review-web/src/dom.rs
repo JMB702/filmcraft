@@ -42,6 +42,9 @@ struct Els {
     who: Option<HtmlDialogElement>,
     whoname: Option<HtmlInputElement>,
     stage: HtmlElement,
+    /// The scroller of the upright page and the picture-and-transport block that sticks in it.
+    scroller: Option<HtmlElement>,
+    deck: Option<HtmlElement>,
     /// The buffered stretch on the scrub bar and the playback notice over the picture (made here).
     buf: Option<HtmlElement>,
     note: Option<HtmlElement>,
@@ -94,6 +97,10 @@ struct App {
     last_toggle: f64,
     /// When the buffered stretch was last drawn.
     buf_drawn: f64,
+    /// The picture height, shrink and smallest deck last written (see `fit_deck`).
+    deck_shown: Cell<Option<(i32, i32, i32)>>,
+    /// The window size `fit_viewport` last worked from, to catch a resize whose event was missed.
+    fitted: Cell<(f64, f64)>,
     /// Comments written without a connection, sent when it returns.
     outbox: Vec<logic::Queued>,
     outbox_key: String,
@@ -244,6 +251,8 @@ async fn run() -> Result<(), String> {
         who: by_id(&doc, "who").ok(),
         whoname: by_id(&doc, "whoname").ok(),
         stage: by_id(&doc, "stage")?,
+        scroller: by_id(&doc, "scroller").ok(),
+        deck: by_id(&doc, "deck").ok(),
         buf: None,
         note: None,
         doc,
@@ -292,6 +301,8 @@ async fn run() -> Result<(), String> {
         note_sticky: false,
         last_toggle: 0.0,
         buf_drawn: 0.0,
+        deck_shown: Cell::new(None),
+        fitted: Cell::new((0.0, 0.0)),
         flush_at: (!outbox.is_empty()).then(js_sys::Date::now),
         outbox,
         outbox_key,
@@ -658,6 +669,7 @@ impl App {
         let inner = self.win.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
         let typing = self.els.doc.active_element().is_some_and(|e| matches!(e.tag_name().as_str(), "INPUT" | "TEXTAREA"));
         let width = self.win.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+        self.fitted.set((width, inner));
         let rest = logic::Rest::next(self.rest.get(), width, inner, typing);
         self.rest.set(rest);
         let rest_height = rest.map_or(inner, |r| r.height);
@@ -685,6 +697,50 @@ impl App {
         let _ = classes.toggle_with_force("compose", touch == Some(true));
         let _ = classes.toggle_with_force("side", rest.is_some_and(logic::Rest::side_by_side));
         let _ = classes.toggle_with_force("low", rest.is_some_and(logic::Rest::low));
+        self.fit_deck();
+    }
+
+    /// The upright page's picture height (`--vidh`), what it has given to the comments
+    /// (`--shrink`) and the `stack` class; see review.css and `logic::deck`. Called on every
+    /// scroll of the comments, on layout changes and each tick; writes only what changed.
+    fn fit_deck(&self) {
+        let (Some(root), Some(scroller), Some(deck)) =
+            (self.els.doc.document_element().and_then(|r| r.dyn_into::<HtmlElement>().ok()), &self.els.scroller, &self.els.deck)
+        else {
+            return;
+        };
+        let classes = root.class_list();
+        let stack = !classes.contains("side") && !classes.contains("typing");
+        let v = &self.els.video;
+        // the file's own size once known; before that the sequence's (the same shape)
+        let (vw, vh) = if v.video_width() > 0 && v.video_height() > 0 { (v.video_width(), v.video_height()) } else { (v.width(), v.height()) };
+        let screen = self.els.doc.body().map_or(0, |b| b.client_height());
+        let fit = if stack {
+            logic::deck(f64::from(self.els.stage.client_width()), f64::from(vw), f64::from(vh), f64::from(screen), f64::from(scroller.scroll_top()))
+        } else {
+            None
+        };
+        let _ = classes.toggle_with_force("stack", stack && fit.is_some());
+        let style = root.style();
+        let Some(d) = fit else {
+            if self.deck_shown.take().is_some() {
+                for name in ["--vidh", "--shrink", "--deckmin"] {
+                    let _ = style.remove_property(name);
+                }
+            }
+            return;
+        };
+        // the transport under the picture keeps its height; with the smallest picture that is
+        // the least the deck covers, which is where a comment scrolled into view must stop
+        let transport = (deck.client_height() - v.client_height()).max(0);
+        let key = (d.video as i32, d.shrink as i32, d.floor as i32 + transport);
+        if self.deck_shown.get() == Some(key) {
+            return;
+        }
+        self.deck_shown.set(Some(key));
+        let _ = style.set_property("--vidh", &format!("{}px", key.0));
+        let _ = style.set_property("--shrink", &format!("{}px", key.1));
+        let _ = style.set_property("--deckmin", &format!("{}px", key.2));
     }
 
     /// Typing on a touch screen: `Some(true)` in the comment bar, `Some(false)` in a comment's
@@ -711,8 +767,12 @@ impl App {
     /// Every frame: catch a focus change whose event was missed, and refresh the readout.
     fn check_layout(&self) {
         let on = self.els.doc.document_element().is_some_and(|r| r.class_list().contains("typing"));
-        if on != self.touch_typing().is_some() {
+        let size = |v: Result<JsValue, JsValue>| v.ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let now = (size(self.win.inner_width()), size(self.win.inner_height()));
+        if on != self.touch_typing().is_some() || now != self.fitted.get() {
             self.fit_viewport();
+        } else {
+            self.fit_deck();
         }
         let Some(d) = &self.diag else { return };
         let vv = self.win.visual_viewport();
@@ -1572,6 +1632,13 @@ fn wire_viewport(app: &Shared, win: &Window) {
         let a2 = app.clone();
         listen(target, name, move |_: Event| {
             with(&a2, |a| a.fit_viewport());
+        });
+    }
+    // the comments scrolling: the picture follows at once, not a frame later
+    if let Some(sc) = with(app, |a| a.els.scroller.clone()).flatten() {
+        let a2 = app.clone();
+        listen(&sc, "scroll", move |_: Event| {
+            with(&a2, |a| a.fit_deck());
         });
     }
     with(app, |a| a.fit_viewport());

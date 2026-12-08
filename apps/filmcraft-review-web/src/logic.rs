@@ -438,6 +438,51 @@ pub fn shell(inner_height: f64, rest_height: f64, vv_height: f64, vv_offset_top:
     Some(Shell { height, top, keyboard: typing && full - height > KEYBOARD_MIN })
 }
 
+/// The picture's height in the upright page, and how far the comments have pushed it down in size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Deck {
+    /// The video box's height now, CSS px.
+    pub video: f64,
+    /// How much shorter that is than its full height (the room handed to the comments).
+    pub shrink: f64,
+    /// The smallest the picture gets.
+    pub floor: f64,
+}
+
+/// A picture taller than this share of the screen leaves the comments too little room.
+const DECK_CAP: f64 = 0.62;
+/// The header, the transport and the composer: what the picture never takes.
+const DECK_RESERVE: f64 = 340.0;
+/// A capped (upright) picture also leaves this much, so a line of comments shows from the start.
+const DECK_PEEK: f64 = 60.0;
+/// The smallest picture: this share of the screen, and never under `DECK_MIN` px.
+const DECK_FLOOR: f64 = 0.24;
+const DECK_MIN: f64 = 120.0;
+
+/// The picture's height for a video of `video_w`×`video_h` in a stage `stage_width` wide on a
+/// page `screen_h` tall, with the comments scrolled by `scroll_top`. A wide video is as tall as
+/// its width gives and stays so. An upright one is capped, and as the comments scroll it gives
+/// its height back to them, pixel for pixel, down to the floor; scrolled back to the top it is
+/// full size again. `None`: sizes that say nothing (the page then keeps its stylesheet size).
+pub fn deck(stage_width: f64, video_w: f64, video_h: f64, screen_h: f64, scroll_top: f64) -> Option<Deck> {
+    let usable = |v: f64| v.is_finite() && v > 0.0;
+    if !usable(stage_width) || !usable(video_w) || !usable(video_h) || !usable(screen_h) {
+        return None;
+    }
+    let natural = stage_width * video_h / video_w;
+    if !usable(natural) {
+        return None;
+    }
+    let floor0 = (screen_h * DECK_FLOOR).max(DECK_MIN);
+    let cap = (screen_h * DECK_CAP).min(screen_h - DECK_RESERVE);
+    let full = if natural > cap { (cap - DECK_PEEK).max(floor0).min(natural) } else { natural }.round().max(1.0);
+    // a few pixels of shrinking would only make the picture twitch
+    let floor = floor0.round().min(full);
+    let floor = if full - floor < 40.0 { full } else { floor };
+    let shrink = if scroll_top.is_finite() { scroll_top.round().clamp(0.0, full - floor) } else { 0.0 };
+    Some(Deck { video: full - shrink, shrink, floor })
+}
+
 /// The error text of a failed request: the server's `{"error": …}`, else a generic one.
 pub fn error_text(status: u16, body: &str) -> String {
     let server = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
@@ -631,6 +676,44 @@ mod tests {
             let _ = w.tick(bad, true, bad);
         }
         assert_eq!([1, 2, 3, 4, 5, 9, 0].map(backoff_ms), [2000.0, 4000.0, 8000.0, 16_000.0, 30_000.0, 30_000.0, 2000.0]);
+    }
+
+    #[test]
+    fn an_upright_video_gives_its_height_to_the_comments_as_they_scroll() {
+        // 9:16 on a 375×812 phone: capped, with a line of comments showing
+        let at = |scroll: f64| deck(375.0, 1080.0, 1920.0, 812.0, scroll);
+        assert_eq!(at(0.0), Some(Deck { video: 412.0, shrink: 0.0, floor: 195.0 }));
+        // pixel for pixel while it shrinks, so the comments follow the finger
+        assert_eq!(at(100.0), Some(Deck { video: 312.0, shrink: 100.0, floor: 195.0 }));
+        assert_eq!(at(216.6), Some(Deck { video: 195.0, shrink: 217.0, floor: 195.0 }));
+        // the floor holds however far the list is scrolled, and the top brings it all back
+        assert_eq!(at(5000.0), Some(Deck { video: 195.0, shrink: 217.0, floor: 195.0 }));
+        assert_eq!(at(-40.0), at(0.0));
+        assert_eq!(at(f64::NAN), at(0.0));
+        for s in 0..600 {
+            let d = at(f64::from(s)).unwrap_or(Deck { video: 0.0, shrink: 0.0, floor: 0.0 });
+            assert_eq!(d.video + d.shrink, 412.0);
+            assert!(d.video >= d.floor);
+        }
+        // a wide video is as tall as its width gives and does not move
+        for scroll in [0.0, 50.0, 900.0] {
+            assert_eq!(deck(375.0, 1920.0, 1080.0, 812.0, scroll), Some(Deck { video: 211.0, shrink: 0.0, floor: 211.0 }));
+        }
+        // a square one is not capped on this phone, and still hands its height over
+        assert_eq!(deck(375.0, 1080.0, 1080.0, 812.0, 0.0), Some(Deck { video: 375.0, shrink: 0.0, floor: 195.0 }));
+        assert_eq!(deck(375.0, 1080.0, 1080.0, 812.0, 400.0), Some(Deck { video: 195.0, shrink: 180.0, floor: 195.0 }));
+        // on a very short phone the picture is already near its floor: it stays put
+        let short = deck(320.0, 1080.0, 1080.0, 568.0, 300.0);
+        assert!(short.is_some_and(|d| d.shrink == 0.0 && d.video == d.floor && d.video >= 120.0), "{short:?}");
+        // sizes that say nothing
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -3.0] {
+            assert_eq!(deck(bad, 1080.0, 1920.0, 812.0, 0.0), None);
+            assert_eq!(deck(375.0, bad, 1920.0, 812.0, 0.0), None);
+            assert_eq!(deck(375.0, 1080.0, bad, 812.0, 0.0), None);
+            assert_eq!(deck(375.0, 1080.0, 1920.0, bad, 0.0), None);
+        }
+        // a tiny page still gets a positive height
+        assert!(deck(200.0, 1080.0, 1920.0, 150.0, 0.0).is_some_and(|d| d.video >= 1.0 && d.shrink == 0.0));
     }
 
     #[test]

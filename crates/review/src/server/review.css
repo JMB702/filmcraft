@@ -44,6 +44,8 @@ button { font: inherit; color: inherit; }
 
 /* The player stays in view while comments scroll under it. */
 .stage { position: sticky; top: 0; z-index: 5; background: #000; }
+/* Wrappers for the scripted upright page (see .stack); everywhere else they are not boxes. */
+.scroller, .deck { display: contents; }
 .stage video { display: block; width: 100%; height: auto; max-height: 62dvh; background: #000; }
 @media (orientation: landscape) and (max-height: 500px) {
   html:not(.wasm) .stage video { max-height: 100dvh; }
@@ -205,6 +207,20 @@ html.wasm .stage { position: relative; }
 .c.queued { opacity: .7; }
 html.wasm .stage video { cursor: pointer; max-height: min(62dvh, calc(var(--vvh, 100dvh) - 340px)); }
 html.wasm .feed { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+
+/* The upright scripted page (.stack: not typing, not side by side). The picture with its transport
+   (.deck) and the comments share one scroller, and the deck sticks to its top. The page's wasm
+   sets the picture's height (--vidh): an upright video is capped, and as the comments scroll it
+   gives its height to them pixel for pixel, down to a floor, so they are never a sliver. The
+   deck's bottom margin (--shrink) is what the picture gave up: the comments' place in the scroller
+   stays the same, so they follow the finger at its own speed and the first one stays in view. */
+html.wasm.stack .scroller {
+  display: block; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+  scroll-padding-top: var(--deckmin, 0px);
+}
+html.wasm.stack .deck { display: block; position: sticky; top: 0; z-index: 5; background: var(--bg); margin-bottom: var(--shrink, 0px); }
+html.wasm.stack .feed { flex: none; min-height: auto; overflow: visible; }
+html.wasm.stack .stage video { height: var(--vidh, auto); max-height: var(--vidh, min(62dvh, calc(var(--vvh, 100dvh) - 340px))); }
 html.wasm .c { scroll-margin-top: 8px; }
 html.wasm .composer { position: static; }
 /* The comment time shows under the picture (the transport row), not beside the text box. */
