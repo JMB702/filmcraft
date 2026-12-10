@@ -6,7 +6,7 @@
 //! Automation ids: `diskConflict.reload`, `diskConflict.keep`, `diskConflict.copy`.
 
 use crate::FilmcraftApp;
-use egui::{Frame, Margin, RichText};
+use craft::ui::dialog::{DialogId, DialogResult, PromptChoice, StandardPrompt};
 use serde_json::json;
 
 fn from_save_key() -> egui::Id {
@@ -54,45 +54,57 @@ pub fn answer(app: &mut FilmcraftApp, ctx: &egui::Context, choice: Choice) {
     }
 }
 
+fn prompt_key() -> egui::Id {
+    egui::Id::unique("diskConflict.prompt")
+}
+
 /// The dialog, while a question is open.
 pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let host = super::dialogs::host(ctx);
+    let open: Option<DialogId> = ctx.data(|d| d.get_temp(prompt_key()));
     if app.session.disk.conflict.is_none() {
+        if let Some(id) = open {
+            ctx.data_mut(|d| d.remove::<DialogId>(prompt_key()));
+            host.with(|host| {
+                host.cancel_by_id(ctx, id);
+                host.take_by_id::<StandardPrompt>(id);
+            });
+        }
         return;
     }
-    let t = app.tokens;
+    if let Some(id) = open {
+        let Some(result) = host.with(|host| host.take_by_id::<StandardPrompt>(id)) else { return };
+        ctx.data_mut(|d| d.remove::<DialogId>(prompt_key()));
+        if let DialogResult::Ok(chosen) = result {
+            let choice = match chosen.choice {
+                PromptChoice::Proceed => Choice::KeepMine,
+                PromptChoice::Alternate => Choice::Reload,
+                // Escape and the close button take the answer that keeps everyone's changes, never one that drops them.
+                _ => Choice::SaveCopy,
+            };
+            answer(app, ctx, choice);
+        }
+        // a failed or dismissed answer leaves the question: the next pass asks again
+        ctx.request_repaint();
+        return;
+    }
     let name = app.session.project.name.clone();
     let path = app.session.path.clone().unwrap_or_default();
     let from_save: bool = ctx.data(|d| d.get_temp(from_save_key())).unwrap_or(false);
-    let mut choice = None;
-    egui::Modal::new(egui::Id::unique("disk-conflict-modal")).frame(super::file_dialogs::modal_frame(&t)).show(ctx, |ui| {
-        ui.set_width(520.0);
-        Frame::new().inner_margin(Margin { left: 28, right: 28, top: 24, bottom: 20 }).show(ui, |ui| {
-            ui.label(RichText::new(tl!("Project Changed on Disk")).size(18.0).strong().color(t.text));
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.label(RichText::new(tlf!("Another program changed “{name}” since you opened or saved it here, and you have unsaved changes.", name)).size(13.5).color(t.text));
-            ui.add_space(4.0);
-            ui.label(RichText::new(path).size(12.0).color(t.text_dim));
-            ui.add_space(8.0);
-            ui.label(RichText::new(tl!("Reload from Disk discards your unsaved changes. Keep Mine replaces the newer file when you save. Save Mine as a Copy keeps both: yours in a new file next to the project, then the project reloads.")).size(12.5).color(t.text_dim));
-            ui.add_space(18.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if super::file_dialogs::button(app, ui, "diskConflict.copy", tl!("Save Mine as a Copy"), true) {
-                    choice = Some(Choice::SaveCopy);
-                }
-                let keep = if from_save { tl!("Save Mine (Replace File)") } else { tl!("Keep Mine") };
-                if super::file_dialogs::button(app, ui, "diskConflict.keep", keep, false) {
-                    choice = Some(Choice::KeepMine);
-                }
-                if super::file_dialogs::button(app, ui, "diskConflict.reload", tl!("Reload from Disk"), false) {
-                    choice = Some(Choice::Reload);
-                }
-            });
-        });
-    });
-    // no Escape: each way out is a decision about someone's changes
-    if let Some(c) = choice {
-        answer(app, ctx, c);
-    }
+    let keep = if from_save { tl!("Save Mine (Replace File)") } else { tl!("Keep Mine") };
+    let prompt = StandardPrompt::custom(tlf!("Another program changed “{name}” since you opened or saved it here, and you have unsaved changes.", name))
+        .title(tl!("Project Changed on Disk"))
+        .paragraph(path)
+        .paragraph(tl!("Reload from Disk discards your unsaved changes. Keep Mine replaces the newer file when you save. Save Mine as a Copy keeps both: yours in a new file next to the project, then the project reloads."))
+        .button(PromptChoice::Cancel, tl!("Save Mine as a Copy"))
+        .button(PromptChoice::Proceed, keep)
+        .button(PromptChoice::Alternate, tl!("Reload from Disk"))
+        .default_choice(PromptChoice::Cancel)
+        .automation_key("diskConflict")
+        .answer_key(PromptChoice::Cancel, "copy")
+        .answer_key(PromptChoice::Proceed, "keep")
+        .answer_key(PromptChoice::Alternate, "reload")
+        .instance("diskConflict");
+    let id = host.with(|host| host.open(prompt));
+    ctx.data_mut(|d| d.insert_temp(prompt_key(), id));
 }

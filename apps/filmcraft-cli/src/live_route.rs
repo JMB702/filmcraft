@@ -1,7 +1,7 @@
 //! Where a run goes: into the running app that has the project open (live), or into a headless
 //! session of its own that reads and writes the file.
 //!
-//! `filmcraft-cli --project P …` asks the apps running for this user ([`filmcraft_automation::live`])
+//! `filmcraft-cli --project P …` asks the apps running for this user ([`filmcraft_automation::live_channel`])
 //! whether one has P open. If one does, the commands run there: the user sees them at once and can
 //! undo them, and P is never rewritten behind the app's back. Otherwise the run is headless, as
 //! before. `--live` insists on an app (and without `--project` takes the only one running);
@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use filmcraft_automation::BridgeClient;
-use filmcraft_automation::live::{self, Announcement};
+use filmcraft_automation::live_channel::{self as live, Announcement};
 use serde_json::{Value, json};
 
 use crate::args::Args;

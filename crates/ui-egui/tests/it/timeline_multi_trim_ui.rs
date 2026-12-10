@@ -42,7 +42,7 @@ impl Driver {
         let q = s.active_sequence().unwrap();
         let clips = (0..3).map(|k| (q.video_tracks[k].items[0].id, q.audio_tracks[k].items[0].id)).collect();
         let (tx, rx) = channel();
-        let app = FilmcraftApp::new(s).with_control(rx);
+        let app = FilmcraftApp::new(s, &egui::Context::default()).with_control(rx);
         let harness = crate::support::build(crate::support::builder(), app);
         let mut d = Driver { harness, tx, pointer: egui::Pos2::ZERO, clips };
         d.frames(4);

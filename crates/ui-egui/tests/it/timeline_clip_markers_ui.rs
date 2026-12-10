@@ -33,7 +33,7 @@ impl Driver {
         s.execute("playhead.set", json!({"frame": 40})).unwrap();
         let clip = s.active_sequence().unwrap().video_tracks[0].items[0].id;
         let (tx, rx) = channel();
-        let app = FilmcraftApp::new(s).with_control(rx);
+        let app = FilmcraftApp::new(s, &egui::Context::default()).with_control(rx);
         let harness = crate::support::build(crate::support::builder(), app);
         let mut d = Driver { harness, tx, item, clip };
         d.frames(4);

@@ -213,7 +213,12 @@ impl Map<'_, '_> {
                 }
             }
         }
-        let rate = rate.unwrap_or(FrameRate::FPS_29_97);
+        let rate = rate.unwrap_or_else(|| {
+            if rec.is_some() {
+                self.report.warn(format!("sequence \"{name}\" has no frame rate that could be read; 29.97 fps was used"));
+            }
+            FrameRate::FPS_29_97
+        });
         let (w, h) = size.filter(|(w, h)| filmcraft_project::validate_frame_size(*w, *h).is_ok()).unwrap_or_else(|| {
             if size.is_some() {
                 self.report.warn(format!("sequence \"{name}\" has an unsupported frame size; 1920x1080 was used"));

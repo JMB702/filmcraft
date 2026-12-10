@@ -3,20 +3,17 @@
 //! Nothing unsaved: it reloads by itself. Unsaved changes, or a Save that would replace the newer
 //! file: the dialog asks (Reload from Disk, Keep Mine, Save Mine as a Copy).
 
-use std::sync::mpsc::{Sender, channel};
-
-use egui_kittest::Harness;
+use crate::support::{Drive, builder, driver, launch, start};
 use filmcraft_engine::Session;
 use filmcraft_project::BinEntry;
-use filmcraft_ui_egui::FilmcraftApp;
-use filmcraft_ui_egui::control::ControlRequest;
-use serde_json::{Value, json};
+use serde_json::json;
 
-struct Driver {
-    harness: Harness<'static, FilmcraftApp>,
-    tx: Sender<ControlRequest>,
-    _dir: tempfile::TempDir,
-    path: String,
+driver! {
+    Driver {
+        _dir: tempfile::TempDir,
+        path: String,
+    };
+    const CLICK_SETTLE: usize = 3;
 }
 
 impl Driver {
@@ -27,58 +24,8 @@ impl Driver {
         Session::default().execute("file.saveAs", json!({"path": path})).unwrap();
         let mut s = Session::default();
         s.execute("file.open", json!({"path": path})).unwrap();
-        let (tx, rx) = channel();
-        let app = FilmcraftApp::new(s).with_control(rx);
-        let harness = crate::support::build(crate::support::builder(), app);
-        let mut d = Driver { harness, tx, _dir: dir, path };
-        d.frames(4);
-        d
-    }
-
-    fn frames(&mut self, n: usize) {
-        for _ in 0..n {
-            let ctx = self.harness.ctx.clone();
-            let mut raw = std::mem::take(self.harness.input_mut());
-            eframe::App::raw_input_hook(self.harness.state_mut(), &ctx, &mut raw);
-            *self.harness.input_mut() = raw;
-            self.harness.step();
-        }
-    }
-
-    fn call(&mut self, method: &str, params: Value) -> Value {
-        let (req, reply) = ControlRequest::new(method, params.clone());
-        self.tx.send(req).unwrap();
-        for _ in 0..600 {
-            self.frames(1);
-            if let Ok(v) = reply.try_recv() {
-                return v;
-            }
-        }
-        panic!("no reply to {method} {params}");
-    }
-
-    fn ok(&mut self, method: &str, params: Value) -> Value {
-        let v = self.call(method, params.clone());
-        assert_eq!(v["ok"], json!(true), "{method} {params} failed: {v}");
-        v["result"].clone()
-    }
-
-    fn exec(&mut self, command: &str, params: Value) -> Value {
-        self.ok("engine.execute", json!({"command": command, "params": params}))
-    }
-
-    fn has(&mut self, id: &str) -> bool {
-        let v = self.ok("ui.elements", json!({"prefix": id}));
-        v.as_array().unwrap().iter().any(|e| e["id"] == json!(id))
-    }
-
-    fn click(&mut self, id: &str) {
-        self.ok("ui.click", json!({"id": id}));
-        self.frames(3);
-    }
-
-    fn app(&mut self) -> &mut FilmcraftApp {
-        self.harness.state_mut()
+        let (harness, tx) = launch(s, builder());
+        start(Driver { harness, tx, _dir: dir, path })
     }
 
     fn bins(&mut self) -> Vec<String> {
@@ -209,5 +156,6 @@ fn a_request_right_after_an_outside_write_sees_the_new_file() {
     let v = d.exec("project.inspect", json!({}));
     assert!(v.to_string().contains("Mine") && !v.to_string().contains("Second outside write"), "{v}");
     assert!(d.app().session.disk.conflict.is_some());
+    d.frames(3);
     assert!(d.has("diskConflict.reload"));
 }

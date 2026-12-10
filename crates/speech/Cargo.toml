@@ -21,11 +21,13 @@ download = ["dep:ureq", "dep:rustls", "dep:rustls-rustcrypto"]
 [dependencies]
 filmcraft-time = { workspace = true }
 filmcraft-project = { workspace = true }
+# The shared recogniser interface: a craft-asr transcriber works here as one of ours.
+craft-asr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-candle-core = { version = "0.9", default-features = false, optional = true }
-candle-nn = { version = "0.9", default-features = false, optional = true }
+candle-core = { version = "0.11.1", default-features = false, optional = true }
+candle-nn = { version = "0.11.1", default-features = false, optional = true }
 rayon = { workspace = true }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"], optional = true }
 rustls = { version = "0.23", default-features = false, optional = true }
@@ -34,8 +36,8 @@ sha2 = "0.10"
 
 # On macOS the models run on the GPU through Metal (candle's Metal backend; falls back to the CPU).
 [target.'cfg(target_os = "macos")'.dependencies]
-candle-core = { version = "0.9", default-features = false, features = ["metal"], optional = true }
-candle-nn = { version = "0.9", default-features = false, features = ["metal"], optional = true }
+candle-core = { version = "0.11.1", default-features = false, features = ["metal"], optional = true }
+candle-nn = { version = "0.11.1", default-features = false, features = ["metal"], optional = true }
 
 [[example]]
 name = "transcribe"

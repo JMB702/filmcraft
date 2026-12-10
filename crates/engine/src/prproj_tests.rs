@@ -69,10 +69,10 @@ fn opening_a_premiere_project_makes_a_new_unsaved_project() {
     // a damaged file leaves the open project as it was
     let bad = d.join("Project/bad.prproj");
     std::fs::write(&bad, "<?xml version=\"1.0\"?>\n<PremiereData Version=\"3\">\n<Sequence ObjectUID=\"s\">").unwrap();
-    assert!(s.execute("file.open", json!({"path": bad.to_string_lossy()})).is_err());
+    assert!(s.execute("file.open", json!({"path": bad.to_string_lossy(), "force": true})).is_err());
     assert!(s.project.root.find_bin(filmcraft_project::BinId(keep)).is_some());
 
-    let r = s.execute("file.open", json!({"path": path})).unwrap();
+    let r = s.execute("file.open", json!({"path": path, "force": true})).unwrap();
     assert_eq!(r["format"], "Premiere Pro project", "{r}");
     assert_eq!(s.project.name, "show");
     assert!(s.path.is_none(), "saving must not write over the .prproj");

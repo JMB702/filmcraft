@@ -337,10 +337,17 @@ pub fn plan(s: &Session, p: &Value, replace: bool) -> Result<Plan> {
         let label = s.project.item(item).map(|i| i.name.clone()).unwrap_or_default();
         let Some(ItemKind::Media(m)) = s.project.item(item).map(|i| &i.kind) else { continue };
         d.finish(m.duration());
-        let Some(src) = s.source(item) else {
+        // Only a file's own audio is heard: never the silence of an offline item's slate, nor the
+        // stand-in for a file still being read, either of which would replace its transcript.
+        let (src, loading) = crate::transcript::noting_deferral(|| s.source(item));
+        let Some(src) = src.filter(|src| !m.offline && !src.is_offline_slate()) else {
             skipped.push(json!({"item": item.0, "name": label, "reason": "offline"}));
             continue;
         };
+        if loading {
+            skipped.push(json!({"item": item.0, "name": label, "reason": "still loading"}));
+            continue;
+        }
         if !src.info().has_audio() {
             skipped.push(json!({"item": item.0, "name": label, "reason": "no audio"}));
             continue;
@@ -704,7 +711,8 @@ pub fn run(input: &Input, report: &mut dyn FnMut(u64, u64, &str) -> bool) -> std
                 if languages[ui].is_empty() {
                     languages[ui] = tr.language.clone();
                 }
-                sources[ui] = tr.source.clone();
+                // a result that doesn't say what heard it is still a result: it is the engine's
+                sources[ui] = if tr.source.is_empty() { engine.id() } else { tr.source.clone() };
                 if let Some(emb) = &embedder {
                     let clip = speakers::Clip { audio: &audio, words: &tr.words };
                     let mut sp = |_: f32| report(base + piece_hops, total, &format!("{label}: listening for voices"));
@@ -1117,7 +1125,7 @@ pub(crate) fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     let audio_seconds: f64 = plan.units.iter().map(Unit::seconds).sum();
     let id = s.jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
     let label = format!("Transcribe ({} clip{})", items.len(), if items.len() == 1 { "" } else { "s" });
-    let job = crate::Job { id, label, progress: Default::default(), result: Default::default() };
+    let job = crate::Job { id, label, kind: Default::default(), progress: Default::default(), result: Default::default() };
     let input = Input { units: plan.units, engines, language, diarize, speakers, max_speakers, project: s.project.clone() };
     let outcome: Arc<Mutex<Option<std::result::Result<Outcome, String>>>> = Arc::default();
     let done = Arc::new(AtomicBool::new(false));

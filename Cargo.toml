@@ -4,18 +4,18 @@ members = ["crates/*", "apps/*", "xtask"]
 default-members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.package]
-version = "0.21.0"
+version = "0.21.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
 repository = "https://github.com/storytold/filmcraft"
 
 [workspace.dependencies]
-craft-psd = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+craft-psd = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
 # Shared bounded classic TIFF directory traversal.
-craft-tiff = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+craft-tiff = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
 # The YCbCr codec for stills; the same craft-tiff revision that DNG and craft-raw use.
-craft-tiff-ycbcr = { package = "craft-tiff", version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+craft-tiff-ycbcr = { package = "craft-tiff", version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
 # internal
 filmcraft-time = { path = "crates/time" }
 filmcraft-geom = { path = "crates/geom" }
@@ -34,7 +34,6 @@ filmcraft-edit = { path = "crates/edit" }
 filmcraft-interchange = { path = "crates/interchange" }
 filmcraft-text = { path = "crates/text" }
 filmcraft-captions = { path = "crates/captions" }
-filmcraft-speech = { path = "crates/speech" }
 filmcraft-tts = { path = "crates/tts" }
 filmcraft-tts-text = { path = "crates/tts-text" }
 filmcraft-render = { path = "crates/render" }
@@ -47,6 +46,7 @@ filmcraft-ui-egui = { path = "crates/ui-egui" }
 filmcraft-automation = { path = "crates/automation" }
 filmcraft-platform = { path = "crates/platform" }
 filmcraft-testkit = { path = "crates/testkit" }
+filmcraft-speech = { path = "crates/speech" }
 filmcraft-review = { path = "crates/review", default-features = false }
 
 # foundation
@@ -58,50 +58,49 @@ log = "0.4"
 # All date/time conversion goes through chrono (no hand-rolled calendar code beyond the 400-year range extension; AGENTS.md).
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 rayon = "1"
+exr = { version = "1.74", default-features = false, features = ["rayon"] }
 proptest = "1"
 roxmltree = "0.21"
 # Shared OpenEXR ZIP chunk compression and inflation.
-craft-exr = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+craft-exr = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
 # DPX still reader, on the same commit as craft-media.
-craft-dpx = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+craft-dpx = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
 # Shared YUV4MPEG2 parser and frame index.
-craft-jsonrpc = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248", features = ["async-lines"] }
-craft-fcproj-format = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "33fb95c7189686cab2fc0a6dbc1882ce7237e2c2" }
-craft-font-catalog = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248", default-features = false }
-craft-control-protocol = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24" }
-craft-y4m = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+craft-fcproj-format = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+craft-font-catalog = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b", default-features = false }
+craft-y4m = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
 # Shared lossless JPEG decoding for DNG.
-craft-raw = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248", default-features = false }
+craft-raw = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b", default-features = false }
 # Shared Radiance HDR reader with bounded direct RGBA output.
-craft-hdr = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-tga = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-sniff = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+craft-hdr = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+craft-tga = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+craft-sniff = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
 # Shared OMF Bento container; its object model stays in FilmCraft.
-craft-aaf = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-cfb = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+craft-aaf = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+craft-cfb = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
 # The audio codecs (AAC, AC-3, FLAC, MP1/MP2, Opus) and the containers come from craft-libs. Both
 # are on one commit, so the types they share (CodecParams, ByteSource) are the same.
-craft-media = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248", default-features = false }
-craft-media-source = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-audio = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248", default-features = false, features = ["aac-decode", "aac-encode", "rayon", "ac3-decode", "mpa-decode", "mp3-decode", "decode-native", "symphonia", "opus-decode", "flac-encode", "mp3-encode"] }
+craft-media = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b", default-features = false }
+craft-media-source = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+craft-audio = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b", default-features = false, features = ["aac-decode", "aac-encode", "rayon", "ac3-decode", "mpa-decode", "mp3-decode", "decode-native", "symphonia", "opus-decode", "flac-decode", "flac-encode", "mp3-encode"] }
 # The video codecs (including H.264 encode, APV encode, ProRes, DNxHD / DNxHR and decoders), on the same commit as craft-media.
-craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248", features = ["h264-decode", "h264-encode", "hevc-decode", "vp9-decode", "av1-decode", "vp8-decode", "mpeg2", "apv", "prores", "dnx", "threads"] }
+craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b", features = ["h264-decode", "h264-encode", "hevc-decode", "vp9-decode", "av1-decode", "vp8-decode", "mpeg2", "apv", "prores", "dnx", "threads"] }
 # Exact time, EDL / ALE and the interchange report; serde for the project file's time fields.
-craft-timeline = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-time = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-captions = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+craft-timeline = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+craft-time = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+# Premiere project reader, onto craft-timeline's shared project.
+craft-prproj = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+# Speech-to-text (Whisper transcription, the model catalogue and its consent-gated downloads).
+craft-asr = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+craft-captions = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
 
 # ui
 # Shared frontend components; keep this dependency above the engine boundary.
-craft-ui = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-# The runtime host (ui-egui `framework`): the app's host services, window services, binding overrides and theme mode.
-craft-host = { git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-window = { git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
-craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+craft = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b", default-features = false }
+craft-ui = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
+craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "3509e578ce1c5aa2e133346212502dadf204711b" }
 # egui 0.37: bundled fonts are opt-in, and the monochrome symbol/emoji faces moved to their own
 # feature. FilmCraft paints ✔ ✓ ✖ ⚡ ⚠ ⚙ ♪ ☑ in panel chrome, so both features are part of the
 # production font policy (system_fonts stays off).
@@ -111,7 +110,7 @@ egui_extras = { version = "0.37", default-features = false }
 eframe = { version = "0.37", default-features = false }
 egui_kittest = "0.37"
 # craft-update: app-specific pretend versions apply to startup and manual checks.
-craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248", features = ["ui"] }
+craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "3509e578ce1c5aa2e133346212502dadf204711b", features = ["ui"] }
 rfd = "0.17"
 
 [workspace.lints.rust]
@@ -156,27 +155,54 @@ codegen-units = 1
 
 # Keep the complete egui family and native event bridge on reviewed fork commits.
 [patch.crates-io]
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-egui_extras = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "f5025284445ea19c35f746d96fc0b75468b3f560" }
-winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
+# BEGIN port-kit framework overrides
+krilla = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+hayro = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+hayro-interpret = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+hayro-syntax = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+hayro-jbig2 = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+hayro-cmap = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+hayro-postscript = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+linesweeper = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+vello_common = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+vello_cpu = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui_extras = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
+# END port-kit framework overrides
+# port-kit overridden: ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: emath = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: epaint = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui-winit = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui_glow = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui_extras = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: eframe = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+# port-kit overridden: winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
 
 # cl's app mode (craft-libs docs/development.md, "App workspaces"): every command selects these packages,
 # so egui, eframe and the craft crates resolve to one feature set and build once per target dir.
 [workspace.metadata.cl]
-selection = ["filmcraft", "filmcraft-audio-dsp", "filmcraft-automation", "filmcraft-bitstream", "filmcraft-captions", "filmcraft-cfb", "filmcraft-cli", "filmcraft-codecs", "filmcraft-color", "filmcraft-dng", "filmcraft-edit", "filmcraft-engine", "filmcraft-export", "filmcraft-format", "filmcraft-frame", "filmcraft-geom", "filmcraft-golden", "filmcraft-gpu", "filmcraft-interchange", "filmcraft-isobmff", "filmcraft-matroska", "filmcraft-media", "filmcraft-platform", "filmcraft-project", "filmcraft-render", "filmcraft-scopes", "filmcraft-speech", "filmcraft-testkit", "filmcraft-text", "filmcraft-time", "filmcraft-tts", "filmcraft-tts-text", "filmcraft-ui-egui", "filmcraft-web"]
-tracked = ["egui", "eframe", "craft-ui", "craft-update", "craft-window", "craft-keymap", "craft-i18n", "craft-media", "craft-audio", "craft-video", "craft-timeline"]
+selection = ["filmcraft", "filmcraft-audio-dsp", "filmcraft-automation", "filmcraft-bitstream", "filmcraft-captions", "filmcraft-cfb", "filmcraft-cli", "filmcraft-codecs", "filmcraft-color", "filmcraft-dng", "filmcraft-edit", "filmcraft-engine", "filmcraft-export", "filmcraft-format", "filmcraft-frame", "filmcraft-geom", "filmcraft-golden", "filmcraft-gpu", "filmcraft-interchange", "filmcraft-isobmff", "filmcraft-matroska", "filmcraft-media", "filmcraft-platform", "filmcraft-project", "filmcraft-render", "filmcraft-review", "filmcraft-scopes", "filmcraft-speech", "filmcraft-testkit", "filmcraft-text", "filmcraft-time", "filmcraft-tts", "filmcraft-tts-text", "filmcraft-ui-egui", "filmcraft-web"]
+tracked = ["egui", "eframe", "craft-ui", "craft-update", "craft-i18n", "craft-media", "craft-audio", "craft-video", "craft-timeline"]
 # Build scripts track these (the app's Windows resources, the fonts directory): a value in one command and
 # not the next rebuilds everything above them.
 unset_env = ["FILMCRAFT_REQUIRE_WINRES", "CRAFT_FONTS_REQUIRED"]
@@ -184,65 +210,99 @@ unset_env = ["FILMCRAFT_REQUIRE_WINRES", "CRAFT_FONTS_REQUIRED"]
 # whose main thread has 8 MiB. The UI integration tests need the same.
 set_env = { RUST_MIN_STACK = "8388608" }
 
-# Fork: every craft-libs crate upstream pins at a4db7995 comes from JMB702/craft-libs branch
-# feat/active-tab-underline-a4db799 (that rev plus two commits: the `PanelTabLook::Underline` panel-tab
-# look, an accent bar under the shown tab; and `DockPanels::header_after_tabs`, which keeps the Timeline
-# tab left of its sequence tabs). All of them, so no crate is built twice from two sources.
-# When upstream moves its craft-libs pin, replay those commits on the new rev and repoint this block.
+# BEGIN port-kit framework patch
+# END port-kit framework patch
+
+# Fork: every craft-libs crate upstream pins at 3509e578 comes from JMB702/craft-libs branch
+# feat/active-tab-underline-3509e57 (that rev plus our commits). All of them, so no crate is built twice from two
+# sources. When upstream moves its craft-libs pin, replay our commits on the new rev and rerun
+# the update-filmcraft-fork skill's craft_libs_patch.py.
 [patch."https://github.com/storytold/craft-libs"]
-craft-aaf = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-appkit = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-atomic = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-audio = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-behavior = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-captions = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-cfb = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-cloud-ui = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-codepage = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-color = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-control-protocol = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-docpath = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-dpx = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-exr = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-font-catalog = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-fonts-build = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-frame = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-hdr = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-host = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-i18n = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-jpeg = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-jsonrpc = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-keymap = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-media = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-media-source = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-pdf = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-platform = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-png = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-psd = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-quit = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-raw = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-settings = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-sniff = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-svg = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-tga = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-theme = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-tiff = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-time = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-timeline = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-tracked = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-ui = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-ui-canvas = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-ui-contract = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-ui-macros = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-ui-panels = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-ui-patterns = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-ui-shell = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-ui-widgets = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-update = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-video = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-web-api = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-web-host = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-win32 = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-window = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-xml = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
-craft-y4m = { git = "https://github.com/JMB702/craft-libs", rev = "ffa84f8b7d09a3cce9184b90a03c9a976cdbd149" }
+craft = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-aaf = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-appkit = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-asr = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-atomic = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-audio = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-automation = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-behavior = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-browse = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-captions = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-cfb = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-cloud-ui = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-cms = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-codepage = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-color = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-color-ui = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-control = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-control-protocol = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-dialogs = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-docpath = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-dpx = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-draw = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-exr = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-fcproj-format = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-flags = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-font-catalog = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-font-manager = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-font-os-windows = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-font-store = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-fonts-build = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-frame = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-geom = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-gpu = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-hdr = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-host = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-i18n = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-imaging = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-jpeg = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-jsonrpc = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-keymap = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-media = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-media-source = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-menu = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-nightly = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-pages = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-pathops = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-pdf = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-platform = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-plist = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-png = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-print = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-prproj = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-psd = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-quit = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-raw = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-review = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-settings = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-sniff = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-stream-codecs = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-svg = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-table = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-text = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-tga = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-theme = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-theme-store = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-tiff = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-time = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-timeline = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-tracked = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-ui = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-ui-canvas = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-ui-contract = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-ui-macros = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-ui-panels = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-ui-patterns = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-ui-shell = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-ui-widgets = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-update = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-video = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-web-api = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-web-host = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-win32 = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-window = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-xml = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+craft-y4m = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+hayro-jbig2 = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+hayro-syntax = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }
+linesweeper = { git = "https://github.com/JMB702/craft-libs", rev = "ca3918e2333bfdf96d4f16ca1adb359839e18ba3" }

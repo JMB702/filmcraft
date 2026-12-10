@@ -1,5 +1,5 @@
 use super::*;
-use filmcraft_automation::live::{FORMAT, random_token, write_announcement};
+use filmcraft_automation::live_channel::{FORMAT, random_token, write_announcement};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

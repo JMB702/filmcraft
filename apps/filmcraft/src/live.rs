@@ -1,6 +1,6 @@
 //! The live channel: every normally started app serves its control channel on a Unix domain
 //! socket in a private per-user folder and announces it there
-//! ([`filmcraft_automation::live`]), so `filmcraft-cli --project P …` runs its commands in this
+//! ([`filmcraft_automation::live_channel`]), so `filmcraft-cli --project P …` runs its commands in this
 //! app when P is open here, instead of rewriting P behind its back. No flags are needed;
 //! `--no-live` or `FILMCRAFT_LIVE=0` turns it off. `--control <port>` still works beside it.
 //!
@@ -8,12 +8,15 @@
 //! carry the token from the 0600 announcement. Nothing listens on the network. Windows has no live
 //! channel yet.
 
+#[cfg(unix)]
+mod serve;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 
-use filmcraft_automation::live::{self, Announcement};
+use filmcraft_automation::live_channel::{self as live, Announcement};
 use filmcraft_ui_egui::ControlRequest;
 
 /// This app's announcement; dropping it (when the app quits) removes the files.
@@ -92,7 +95,7 @@ fn start_in(dir: &std::path::Path, ctx: egui::Context, tx: Sender<ControlRequest
         let _ = std::fs::remove_file(&socket);
         return Err(format!("{}: {e}", file.display()));
     }
-    crate::control_server::spawn_accept_loop(listener, tx, ctx, token, ready);
+    serve::spawn(listener, tx, ctx, token, ready);
     log::info!("live channel at {}", socket.display());
     Ok(Live { file, announcement })
 }

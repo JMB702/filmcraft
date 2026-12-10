@@ -128,4 +128,34 @@ mod tests {
         assert!(used(&[egui::Event::Text("m".into())]));
         assert!(used(&[click()]));
     }
+
+    /// The UI redraw stall: eframe runs only `logic` while the window system reports the window
+    /// hidden, so a window stuck on a stale "hidden" report never draws again, however it is used.
+    /// Once the person clicks into it, `logic` asks for a painted pass despite the report, at once,
+    /// and keeps asking (a full pass also runs `logic`) until the window system reports again.
+    #[test]
+    fn a_window_used_while_reported_hidden_is_painted_anyway() {
+        use crate::FilmcraftApp;
+        fn pass(app: &mut FilmcraftApp, ctx: &egui::Context, occluded: bool, events: Vec<egui::Event>) -> (bool, bool) {
+            let mut raw = egui::RawInput { events, ..Default::default() };
+            let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            viewport.minimized = Some(false);
+            viewport.occluded = Some(occluded);
+            eframe::App::raw_input_hook(app, ctx, &mut raw);
+            let output = ctx.run_logic(&raw, |ctx| app.logic_inner(ctx));
+            let paint = output
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|commands| commands.contains(&egui::ViewportCommand::RequestPaintWhileHidden));
+            (paint, ctx.has_requested_repaint())
+        }
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default(), &ctx);
+        assert!(!pass(&mut app, &ctx, true, vec![]).0, "a hidden window nobody uses is left unpainted");
+        assert_eq!(pass(&mut app, &ctx, true, vec![click()]), (true, true), "a click into it gets a painted pass at once");
+        assert!(pass(&mut app, &ctx, true, vec![]).0, "and the next passes are painted too");
+        assert!(!pass(&mut app, &ctx, false, vec![]).0, "until the window system reports it shown");
+        assert!(!pass(&mut app, &ctx, true, vec![]).0, "after which a real hide is trusted again");
+    }
 }

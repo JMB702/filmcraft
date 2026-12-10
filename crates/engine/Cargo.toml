@@ -17,12 +17,14 @@ whisper = ["filmcraft-speech/whisper"]
 # macOS. Off by default and in wasm builds.
 parakeet = ["filmcraft-speech/parakeet"]
 # Speech-model downloads over HTTPS.
-speech-download = ["filmcraft-speech/download"]
+speech-download = ["craft-asr/download", "filmcraft-speech/download"]
 # Natural voices for Text to Speech: Kokoro-82M on candle (CPU) and their download.
-neural-voices = ["filmcraft-tts/kokoro", "speech-download"]
+neural-voices = ["filmcraft-tts/kokoro", "filmcraft-tts/download", "speech-download"]
 
 [dependencies]
 rayon = { workspace = true }
+# `control`: the agent settings saved in the preferences (`integrations`); no UI and no network, every target.
+craft = { workspace = true, features = ["keymap", "control"] }
 filmcraft-time = { workspace = true }
 filmcraft-geom = { workspace = true }
 filmcraft-color = { workspace = true }
@@ -40,6 +42,7 @@ filmcraft-export = { workspace = true }
 filmcraft-format = { workspace = true }
 filmcraft-interchange = { workspace = true }
 filmcraft-captions = { workspace = true }
+craft-asr = { workspace = true }
 filmcraft-speech = { workspace = true }
 filmcraft-tts = { workspace = true }
 filmcraft-review = { workspace = true, features = ["server"] }
@@ -57,6 +60,5 @@ image = { version = "0.25", default-features = false, features = ["png", "gif"] 
 filmcraft-testkit = { workspace = true }
 tempfile = "3"
 filmcraft-audio-dsp = { workspace = true, features = ["test-util"] }
-rayon = { workspace = true }
 filmcraft-dng = { workspace = true, features = ["writer"] }
 filmcraft-isobmff = { workspace = true }

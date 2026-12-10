@@ -47,7 +47,7 @@ impl Driver {
         let video: Vec<ClipId> = q.video_tracks.iter().map(|t| t.items[0].id).collect();
         let audio: Vec<ClipId> = q.audio_tracks.iter().map(|t| t.items[0].id).collect();
         let (tx, rx) = channel();
-        let app = FilmcraftApp::new(s).with_control(rx);
+        let app = FilmcraftApp::new(s, &egui::Context::default()).with_control(rx);
         let harness = crate::support::build(crate::support::builder(), app);
         let mut d = Driver { harness, tx, pointer: egui::Pos2::ZERO, video, audio };
         d.frames(4);
@@ -176,7 +176,12 @@ fn a_box_dragged_past_the_bottom_scrolls_the_audio_tracks_down_and_takes_them() 
     // and back up: a box started low among the audio tracks, held at their top edge, scrolls them back
     let r = d.clip_rect(last).unwrap();
     d.press(egui::pos2(r[0] - 40.0, r[1] + r[3] / 2.0));
-    let split = d.harness.state().tl.layout.as_ref().map(|l| l.split_y).unwrap();
+    // the top of the audio pane: the topmost part of an audio track on show
+    let split = {
+        let app = d.harness.state();
+        let tracks: Vec<u64> = app.session.active_sequence().unwrap().audio_tracks.iter().map(|t| t.id.0).collect();
+        app.tl.rows.iter().filter(|r| tracks.contains(&r.track.0) && r.visible.is_positive()).map(|r| r.visible.min.y).fold(f32::INFINITY, f32::min)
+    };
     d.move_to(egui::pos2(r[0] + 60.0, split + 8.0));
     let held = d.scrolls().1;
     d.hold_until(|app| app.ui.timeline.a_scroll == 0.0);
@@ -212,12 +217,12 @@ fn a_box_scrolls_down_and_sideways_at_once() {
     let mut d = Driver::tall();
     let r1 = d.clip_rect(d.audio[0]).unwrap();
     let area = d.tracks_area();
-    let (x0, a0) = (d.harness.state().ui.timeline.scroll, d.scrolls().1);
+    let (x0, a0) = (d.harness.state().ui.timeline.time.start.seconds(), d.scrolls().1);
     d.press(egui::pos2(r1[0] - 40.0, r1[1] + r1[3] / 2.0));
     // straight to the bottom-right corner, then hold
     d.harness.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(area[0] + area[2] - 5.0, area[1] + area[3] - 4.0)));
     d.frames(20);
-    let (x1, a1) = (d.harness.state().ui.timeline.scroll, d.scrolls().1);
+    let (x1, a1) = (d.harness.state().ui.timeline.time.start.seconds(), d.scrolls().1);
     assert!(x1 > x0 && a1 > a0, "both at once: time {x0} -> {x1}, audio {a0} -> {a1}");
     d.release();
 }
@@ -243,14 +248,18 @@ fn a_clip_dragged_past_the_bottom_lands_on_a_track_scrolled_into_view() {
     d.press(egui::pos2(x, y));
     d.move_to(egui::pos2(x, area[1] + area[3] - 4.0));
     assert!(d.scrolls().1 > 0.0, "the audio tracks scroll while the clip is held past their bottom");
+    // to the end: the scroll rests
+    let (mut last, mut rested) = (-1.0, 0);
     d.hold_until(|app| {
-        let v = &app.ui.timeline;
-        v.a_scroll > 0.0 && app.tl.layout.as_ref().is_some_and(|l| v.a_scroll >= l.panes.max_a_scroll)
+        let now = app.ui.timeline.a_scroll;
+        rested = if now == last { rested + 1 } else { 0 };
+        last = now;
+        now > 0.0 && rested > 10
     });
     d.release();
     let q = d.harness.state().session.active_sequence().unwrap();
     let (track, _) = q.find_item(a1).unwrap();
     let index = q.audio_tracks.iter().position(|t| t.id == track).unwrap();
     let (v, a) = d.scrolls();
-    assert_eq!(index, N - 1, "the clip went to A{N}, at the bottom (scrolls {v} {a}, layout {:?})", d.harness.state().tl.layout.as_ref().map(|l| l.panes));
+    assert_eq!(index, N - 1, "the clip went to A{N}, at the bottom (scrolls {v} {a})");
 }

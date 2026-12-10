@@ -27,6 +27,7 @@ pub mod models;
 pub mod nemo;
 #[cfg(feature = "parakeet")]
 pub mod parakeet;
+pub mod shared;
 pub mod speakers;
 #[cfg(feature = "parakeet")]
 pub mod titanet;

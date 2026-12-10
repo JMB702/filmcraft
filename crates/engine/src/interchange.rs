@@ -1,12 +1,16 @@
 //! Interchange documents (CMX 3600 EDL, FCP7 XML, FCPXML, OTIO, AAF, OMF, and Premiere Pro projects
 //! for import) ↔ the session's project.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 
 use filmcraft_interchange::{ExportOptions, Format, ImportOptions};
+use filmcraft_media::{MediaError, SharedSource};
 use filmcraft_project::{BinId, ItemId, ItemKind, MediaRef};
 
-use crate::{EngineError, Result, Session};
+use crate::{EngineError, MediaPool, Result, Services, Session};
 
 /// File extensions of the interchange documents `file.import` reads (lower case). The Media
 /// Browser lists the same set.
@@ -40,16 +44,21 @@ pub const LINK_MEDIA_BUDGET: std::time::Duration = std::time::Duration::from_sec
 /// Open `file` on a helper thread, waiting at most `wait`. None: it took longer (the helper
 /// finishes or stays blocked on its own; its result is dropped). Hosts that cannot start threads
 /// (the browser) open it here.
-fn open_within(s: &Session, file: &str, wait: std::time::Duration) -> Option<std::result::Result<filmcraft_media::SharedSource, filmcraft_media::MediaError>> {
-    let (pool, services, owned) = (s.media.clone(), s.services.clone(), file.to_string());
+fn open_within(
+    media: &Arc<MediaPool>,
+    services: &Arc<dyn Services>,
+    file: &str,
+    wait: std::time::Duration,
+) -> Option<std::result::Result<SharedSource, MediaError>> {
+    let (pool, host, owned) = (media.clone(), services.clone(), file.to_string());
     let (tx, rx) = std::sync::mpsc::channel();
     let job = move || {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.open_file(&owned, &*services)))
-            .unwrap_or_else(|_| Err(filmcraft_media::MediaError::Decode(format!("{owned}: the opener failed"))));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.open_file(&owned, &*host)))
+            .unwrap_or_else(|_| Err(MediaError::Decode(format!("{owned}: the opener failed"))));
         let _ = tx.send(r);
     };
     if std::thread::Builder::new().name("filmcraft-link-media".into()).spawn(job).is_err() {
-        return Some(s.media.open_file(file, &*s.services));
+        return Some(media.open_file(file, &**services));
     }
     rx.recv_timeout(wait).ok()
 }
@@ -80,8 +89,8 @@ fn write_embedded_audio(s: &Session, path: &str, wav: &[u8]) -> Result<String> {
     Err(EngineError::Other(format!("{path}: no unused embedded-audio filename after 1000 attempts")))
 }
 
-/// Import a document: merge its bins, media and sequences into the project (one undo step), then
-/// link each media file that exists on disk. Returns the new sequences. The document's items go
+/// Import a document: merge its bins, media and sequences into the project and link each media file
+/// that exists on disk, as one undo step. Returns the new sequences. The document's items go
 /// into `bin` (the Project panel's current bin, as for media files); the root when it is `None`
 /// or no longer exists.
 pub fn import(s: &mut Session, path: &str, bytes: &[u8], format: Format, bin: Option<BinId>) -> Result<Value> {
@@ -122,7 +131,7 @@ pub fn parse(s: &mut Session, path: &str, bytes: &[u8], format: Format) -> Resul
         Format::Aaf | Format::Omf => {
             let r = if format == Format::Aaf { filmcraft_interchange::aaf::import(bytes, &opts) } else { filmcraft_interchange::omf::import(bytes, &opts) };
             let (mut fragment, extracted, report) = r.map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-            crate::doc_path::absolutize(&mut fragment.project, Some(path));
+            crate::doc_path::absolutize(&mut fragment.project, Some(path), crate::doc_path::FindMedia::of(s));
             for m in extracted {
                 let media = fragment
                     .project
@@ -162,9 +171,19 @@ pub fn parse(s: &mut Session, path: &str, bytes: &[u8], format: Format) -> Resul
             sequence.settings.validate().map_err(|e| EngineError::Other(format!("{path}: invalid imported sequence settings: {e}")))?;
         }
     }
-    crate::doc_path::absolutize(&mut fragment.project, Some(path));
+    crate::doc_path::absolutize(&mut fragment.project, Some(path), crate::doc_path::FindMedia::of(s));
     let name = opts.name.unwrap_or_else(|| format.name().to_string());
     Ok(Parsed { fragment, report, name, alternates })
+}
+
+/// What [`merge_within`] made of a document's media.
+#[derive(Default)]
+struct Linked {
+    seqs: Vec<ItemId>,
+    linked: BTreeMap<ItemId, (String, SharedSource)>,
+    offline: Vec<String>,
+    failed: Vec<(ItemId, String, MediaError)>,
+    deferred: Vec<String>,
 }
 
 /// Merge a read document into the project and link its media (see [`import`]).
@@ -182,86 +201,84 @@ pub(crate) fn merge_within(s: &mut Session, path: &str, format: Format, parsed: 
         }
     }
     let before: std::collections::HashSet<ItemId> = s.project.items.keys().copied().collect();
-    let seqs = s.edit(&format!("Import {name}"), |proj, _| {
-        let seqs = filmcraft_interchange::merge_into(proj, fragment, bin);
-        // A document that sets only some Motion parameters leaves the others at their "auto"
-        // (NaN) defaults. Resolve them as placing a clip does, for every format. A media file's
-        // picture size is only what the document says so far (an EDL says nothing: the importer
-        // assumes the sequence size), so its clips' anchors wait for Link Media below.
-        proj.resolve_placed_auto_points(|seq| !before.contains(&seq), |source| !is_file_media(source));
-        Ok(seqs)
-    })?;
-    // Link media: probe each new file-backed item that exists, through the host's reader as a
-    // direct import does (only the container index is read now, not the whole file: #461).
-    let new_media: Vec<(ItemId, String)> = s
-        .project
-        .items
-        .values()
-        .filter(|i| !before.contains(&i.id))
-        .filter_map(|i| match &i.kind {
-            ItemKind::Media(m) => match &m.media {
-                MediaRef::File { path } => Some((i.id, path.clone())),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-    // The document's media paths are opened as stored paths of the document.
-    s.media.add_stored_paths(new_media.iter().map(|(_, p)| p.clone()), Some(path));
-    let mut linked = 0;
-    let mut offline = Vec::new();
-    let mut deferred = Vec::new();
-    let mut report = report_json(&report);
+    let (media, services) = (s.media.clone(), s.services.clone());
     let deadline = web_time::Instant::now() + budget;
-    for (id, mpath) in new_media {
-        let file = match s.media.follow(&mpath) {
-            Ok(file) => file,
-            Err(why) => {
-                log::warn!("{mpath} is not opened: {why}");
-                offline.push(mpath);
-                continue;
-            }
-        };
-        let wait = deadline.saturating_duration_since(web_time::Instant::now());
-        let opened = if wait.is_zero() { None } else { open_within(s, &file, wait) };
-        let Some(opened) = opened else {
-            deferred.push(mpath);
-            continue;
-        };
-        match opened {
-            Ok(src) => {
-                let info = src.info().clone();
-                let identity = crate::relink::identity_of(&*s.services, &file).ok();
-                let rebase = (format == Format::Edl).then_some(info.start_timecode).flatten();
-                s.edit("Link Media", |proj, _| {
-                    if let Some(item) = proj.items.get_mut(&id)
-                        && let ItemKind::Media(m) = &mut item.kind
-                    {
-                        let rate = info.video.as_ref().map(|v| v.frame_rate);
-                        m.info = info.clone();
-                        m.offline = false;
-                        m.identity = identity;
-                        if let (Some(tc), Some(rate)) = (rebase, rate) {
-                            filmcraft_interchange::rebase_source_timecode(proj, id, tc, rate);
-                        }
-                    }
-                    // the picture size is now the file's own: centre the anchors of its clips in it
-                    proj.resolve_placed_auto_points(|seq| !before.contains(&seq), |source| source.id == id);
-                    Ok(())
-                })?;
-                s.media.insert_file(id, &mpath, src);
-                linked += 1;
-            }
-            Err(e) => {
-                // a cloud placeholder was not read (that would wait for its download): say so
-                let reason = crate::media_pool::offline_reason(&e);
-                if reason == filmcraft_render::offline::OfflineReason::NotDownloaded {
-                    report.push(e.to_string());
+    // The media is linked inside the edit, not in one of its own per file: undo takes the whole
+    // import back in one step, and a document with many files leaves the user's history alone.
+    let Linked { seqs, linked, offline, failed, deferred } = s.edit(&format!("Import {name}"), |proj, _| {
+        let seqs = filmcraft_interchange::merge_into(proj, fragment, bin);
+        let new_media: Vec<(ItemId, String)> = proj
+            .items
+            .values()
+            .filter(|i| !before.contains(&i.id))
+            .filter_map(|i| match &i.kind {
+                ItemKind::Media(m) => match &m.media {
+                    MediaRef::File { path } => Some((i.id, path.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        // The document's media paths are opened as stored paths of the document.
+        media.add_stored_paths(new_media.iter().map(|(_, p)| p.clone()), Some(path));
+        let mut out = Linked { seqs, ..Default::default() };
+        // Link media: probe each new file-backed item that exists, through the host's reader as a
+        // direct import does (only the container index is read now, not the whole file: #461).
+        for (id, mpath) in new_media {
+            let file = match media.follow(&mpath) {
+                Ok(file) => file,
+                Err(why) => {
+                    log::warn!("{mpath} is not opened: {why}");
+                    out.offline.push(mpath);
+                    continue;
                 }
-                s.media.set_offline(id, reason, &mpath, &e.to_string());
-                offline.push(mpath);
+            };
+            let wait = deadline.saturating_duration_since(web_time::Instant::now());
+            let opened = if wait.is_zero() { None } else { open_within(&media, &services, &file, wait) };
+            let src = match opened {
+                None => {
+                    out.deferred.push(mpath);
+                    continue;
+                }
+                Some(Err(e)) => {
+                    out.failed.push((id, mpath.clone(), e));
+                    out.offline.push(mpath);
+                    continue;
+                }
+                Some(Ok(src)) => src,
+            };
+            let info = src.info().clone();
+            let rebase = (format == Format::Edl).then_some(info.start_timecode).flatten();
+            let rate = info.video.as_ref().map(|v| v.frame_rate);
+            if let Some(m) = proj.item_mut(id).and_then(|i| i.as_media_mut()) {
+                m.info = info;
+                m.offline = false;
+                m.identity = crate::relink::identity_of(&*services, &file).ok();
             }
+            if let (Some(tc), Some(rate)) = (rebase, rate) {
+                filmcraft_interchange::rebase_source_timecode(proj, id, tc, rate);
+            }
+            out.linked.insert(id, (mpath, src));
         }
+        // A document that sets only some Motion parameters leaves the others at their "auto"
+        // (NaN) defaults. Resolve them as placing a clip does, for every format. The picture size
+        // of a media file that wasn't linked is only what the document says (an EDL says nothing:
+        // the importer assumes the sequence size), so its clips' anchors stay "auto" until it is.
+        proj.resolve_placed_auto_points(|seq| !before.contains(&seq), |source| !is_file_media(source) || out.linked.contains_key(&source.id));
+        Ok(out)
+    })?;
+    let linked_count = linked.len();
+    for (id, (mpath, src)) in linked {
+        s.media.insert_file(id, &mpath, src);
+    }
+    let mut report = report_json(&report);
+    for (id, mpath, e) in failed {
+        // a cloud placeholder was not read (that would wait for its download): say so
+        let reason = crate::media_pool::offline_reason(&e);
+        if reason == filmcraft_render::offline::OfflineReason::NotDownloaded {
+            report.push(e.to_string());
+        }
+        s.media.set_offline(id, reason, &mpath, &e.to_string());
     }
     if !deferred.is_empty() {
         log::warn!("media not probed within {budget:?}, opened when played: {}", deferred.join(", "));
@@ -276,7 +293,7 @@ pub(crate) fn merge_within(s: &mut Session, path: &str, format: Format, parsed: 
     Ok(json!({
         "format": format.name(),
         "sequences": seqs.iter().map(|i| i.0).collect::<Vec<_>>(),
-        "linkedMedia": linked,
+        "linkedMedia": linked_count,
         "offlineMedia": offline,
         "deferredMedia": deferred,
         "report": report,

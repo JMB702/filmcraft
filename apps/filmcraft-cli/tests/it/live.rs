@@ -10,7 +10,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use filmcraft_automation::live::{Announcement, FORMAT, random_token, write_announcement};
+use filmcraft_automation::live_channel::{Announcement, FORMAT, random_token, write_announcement};
 use serde_json::{Value, json};
 
 struct Env {

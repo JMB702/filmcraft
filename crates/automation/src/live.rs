@@ -1,301 +1,171 @@
-//! Finding the FilmCraft apps running for this user, so outside tools can edit the project that is
-//! open in one of them ("live"), instead of writing its file behind the app's back.
+//! Plain `filmcraft-cli mcp`: tools go to the open FilmCraft window while agents may use it (Settings
+//! ▸ AI Integrations; with the suite's `AI-MCP` flag the ArtCraft Launcher's switch), found through
+//! the connection file the app publishes in its data folder, and otherwise to a session without a
+//! window, as `mcp` always did (`--headless` forces that). The file is read again on every tool call, so the app may start,
+//! quit or move to another port while the MCP client stays connected; the client's configuration
+//! holds no port and no token.
 //!
-//! Every app started normally serves its control channel on a Unix domain socket and announces it
-//! with a small JSON file in a private per-user directory ([`live_dir`]):
+//! While agents may use the app but it is closed, Settings ▸ AI Integrations ▸ When FilmCraft Is
+//! Closed (or `--when-closed`) decides: start the app and wait for it, work without a window, or an
+//! error that says what to do. A session that went headless stays headless for the rest of the MCP
+//! session, so the project doesn't move under the agent.
 //!
-//! ```text
-//! ~/Library/Application Support/FilmCraft/live/      (0700, owned by the user)
-//!     <pid>.json                                       (0600: pid, socket, token, open project)
-//!     <pid>.sock                                       (the socket itself)
-//! ```
-//!
-//! Only the user can enter the directory, so only the user's processes can reach a socket in it;
-//! nothing listens on the network. Each request must still carry the token from the announcement
-//! (64 random hex characters), so a socket that ends up somewhere less private is still closed to
-//! anyone who cannot read the announcement. Each app has its own pid-named pair of files, so
-//! several apps can run at once. An app removes its files when it quits; the files of an app that
-//! crashed stay behind, and readers treat them as absent: the process is gone, or the socket
-//! refuses connections (which also covers a reused pid). See `docs/control-protocol.md`.
-//!
-//! Windows has no live channel yet (no per-user socket there): [`live_dir`] is `None`.
+//! The lookup is the framework's, shared by every Craft app (`craft::control::agents::Live`); this
+//! module supplies FilmCraft's parts: where its settings are, its window client
+//! ([`BridgeClient::signed_in`]) and its headless session.
 
-use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use craft::control::agents::{self, AgentFolders, AgentSettings, Consent, HeadlessFolders, Route, Window};
 
-/// Overrides the live directory (tests, sandboxes). Both the app and the CLI read it.
-pub const DIR_ENV: &str = "FILMCRAFT_LIVE_DIR";
-/// `0`, `off`, `false` or `no` turns the live channel off in the app (like `--no-live`).
-pub const SWITCH_ENV: &str = "FILMCRAFT_LIVE";
-/// Version of the announcement format.
-pub const FORMAT: u32 = 1;
-/// Longest socket path used as is. `sun_path` holds 104 bytes on macOS and 108 on Linux,
-/// including the terminating NUL; a longer path goes to a private folder in the temp directory.
-const MAX_SOCKET_PATH: usize = 100;
-/// Largest announcement read; a real one is a few hundred bytes.
-const MAX_ANNOUNCEMENT: u64 = 64 * 1024;
+pub use craft::control::agents::WhenAppClosed;
+use filmcraft_engine::Session;
+use filmcraft_engine::autosave::Integrations;
 
-/// What a running app writes about itself.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Announcement {
-    pub format: u32,
-    pub pid: u32,
-    /// The Unix domain socket serving the control channel.
-    pub socket: PathBuf,
-    /// The credential every request must carry (64 hex characters).
-    pub token: String,
-    /// The project file open in the app now (`None`: an unsaved project or none). A hint for
-    /// people and tools; ask the app (`file.diskStatus`) for the authoritative answer.
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub app_version: String,
-    #[serde(default)]
-    pub started_unix: i64,
+use crate::BridgeClient;
+
+pub use craft::control::agents::{LAUNCH_TIMEOUT, LaunchFn, mcp_flag};
+
+/// The id the ArtCraft Launcher's app list names FilmCraft by (its catalog id).
+pub const LAUNCHER_APP_ID: &str = "filmcraft";
+/// The app's name in the lookup's messages and in its default agent folder,
+/// `Documents/ArtCraft/Agents/FilmCraft`.
+pub const APP_NAME: &str = "FilmCraft";
+/// The desktop app's file name beside the CLI (without `.exe`).
+const APP_EXE: &str = "filmcraft";
+/// The preferences file in the data folder, where Settings ▸ AI Integrations is saved.
+const PREFS_FILE: &str = "preferences.json";
+
+/// Makes the session a headless call works in (the CLI's `--data-dir` presets and so on).
+pub type OpenSessionFn = Box<dyn Fn() -> Result<Session, String> + Send + Sync>;
+
+/// Whether agents may use the open window now, with Settings ▸ AI Integrations as saved in the data
+/// folder: with the suite's `AI-MCP` flag the ArtCraft Launcher's switch; without it FilmCraft's own
+/// consent ([`Integrations::connect_agents`]), as the app decides.
+pub fn agents_allowed_now(integrations: &Integrations) -> bool {
+    agents::agents_allowed(agents::mcp_flag(), agents::launcher_allows(LAUNCHER_APP_ID), integrations.connect_agents)
 }
 
-/// Is the live channel turned off by [`SWITCH_ENV`]?
-pub fn disabled_by_env(value: Option<&str>) -> bool {
-    value.map(|v| v.trim().to_ascii_lowercase()).is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+/// Settings ▸ AI Integrations as saved in the data folder `dir`, read (and migrated) as the app reads
+/// it; defaults when nothing is saved or the file can't be read, so the CLI never fails over the
+/// app's settings.
+pub fn read_integrations(dir: &Path) -> Integrations {
+    filmcraft_engine::autosave::Preferences::load(&dir.join(PREFS_FILE)).integrations
 }
 
-/// Where apps announce themselves: [`DIR_ENV`], else a `live` folder in the per-user FilmCraft
-/// folder (`~/Library/Application Support/FilmCraft/live` on macOS; `$XDG_RUNTIME_DIR/filmcraft`
-/// on Linux when the session has one, else `~/.local/share/filmcraft/live`). It does not follow
-/// `--data-dir` or a portable install, so the CLI finds the app wherever either was started from.
-/// `None` where there is no live channel (Windows) or no home folder.
-pub fn live_dir() -> Option<PathBuf> {
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(d) = env(DIR_ENV) {
-        return Some(d);
-    }
-    if !cfg!(unix) {
-        return None;
-    }
-    if cfg!(target_os = "macos") {
-        return env("HOME").map(|h| h.join("Library/Application Support/FilmCraft/live"));
-    }
-    if let Some(run) = env("XDG_RUNTIME_DIR") {
-        return Some(run.join("filmcraft"));
-    }
-    env("XDG_DATA_HOME").map(|d| d.join("filmcraft/live")).or_else(|| env("HOME").map(|h| h.join(".local/share/filmcraft/live")))
+/// The framework's part of [`read_integrations`].
+pub fn read_agent_settings(dir: &Path) -> AgentSettings {
+    read_integrations(dir).agents
 }
 
-/// The announcement file of process `pid`.
-pub fn announcement_path(dir: &Path, pid: u32) -> PathBuf {
-    dir.join(format!("{pid}.json"))
+pub struct LiveConfig {
+    /// The app's data folder: its connection file, token file and preferences.
+    pub data_dir: PathBuf,
+    /// Overrides the app's closed-app choice (`--when-closed`).
+    pub when_closed: Option<WhenAppClosed>,
+    /// Starts the app; `None` when this install can't (no app beside the CLI).
+    pub launch: Option<LaunchFn>,
+    pub launch_timeout: Duration,
+    /// Whether the person lets agents use the open app, given the saved Settings ▸ AI Integrations
+    /// ([`agents_allowed_now`]); tests replace it.
+    pub allowed: fn(&Integrations) -> bool,
+    /// The session a headless call works in.
+    pub open_session: OpenSessionFn,
+    /// The default agent folder for an empty folder setting (`Documents/ArtCraft/Agents/FilmCraft`);
+    /// tests replace it.
+    pub default_folder: Option<PathBuf>,
 }
 
-/// 64 random hex characters from the operating system.
-#[cfg(unix)]
-pub fn random_token() -> io::Result<String> {
-    use std::io::Read;
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-#[cfg(unix)]
-mod unix {
-    use super::{Announcement, FORMAT, MAX_ANNOUNCEMENT, MAX_SOCKET_PATH, Path, PathBuf, io};
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-
-    fn uid() -> u32 {
-        rustix::process::getuid().as_raw()
-    }
-
-    /// Why a directory or file may not be trusted, or `None`.
-    fn untrusted(meta: &std::fs::Metadata, what: &str) -> Option<String> {
-        if meta.uid() != uid() {
-            return Some(format!("{what} belongs to another user"));
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Some(format!("{what} can be read or written by other users (mode {:o})", meta.mode() & 0o777));
-        }
-        None
-    }
-
-    /// Create `dir` (and its parents) if needed and make sure it is private: a directory owned by
-    /// this user that no one else may enter. A directory this user owns is tightened to 0700; one
-    /// owned by someone else, or a symlink, is refused.
-    pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        let meta = std::fs::symlink_metadata(dir)?;
-        if !meta.is_dir() {
-            return Err(io::Error::other(format!("{} is not a directory", dir.display())));
-        }
-        if meta.uid() != uid() {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} belongs to another user", dir.display())));
-        }
-        if meta.mode() & 0o077 != 0 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
-    }
-
-    /// Is `dir` private to this user (see [`ensure_private_dir`])? The reason when it is not.
-    pub fn check_private_dir(dir: &Path) -> Result<(), String> {
-        let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if !meta.is_dir() {
-            return Err(format!("{} is not a directory", dir.display()));
-        }
-        untrusted(&meta, &dir.display().to_string()).map_or(Ok(()), Err)
-    }
-
-    /// The socket for process `pid`: in `dir` when the path fits in a socket address, else in a
-    /// private folder in the temp directory named after `dir`.
-    pub fn socket_path(dir: &Path, pid: u32) -> io::Result<PathBuf> {
-        let name = format!("{pid}.sock");
-        let path = dir.join(&name);
-        if path.as_os_str().len() <= MAX_SOCKET_PATH {
-            return Ok(path);
-        }
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        dir.hash(&mut h);
-        let short = std::env::temp_dir().join(format!("filmcraft-live-{}-{:08x}", uid(), h.finish() as u32));
-        ensure_private_dir(&short)?;
-        let path = short.join(name);
-        if path.as_os_str().len() > MAX_SOCKET_PATH {
-            return Err(io::Error::other(format!("no socket path short enough for {}", dir.display())));
-        }
-        Ok(path)
-    }
-
-    /// Write `a` as `file` (0600), replacing it atomically.
-    pub fn write_announcement(file: &Path, a: &Announcement) -> io::Result<()> {
-        let json = serde_json::to_vec_pretty(a).map_err(io::Error::other)?;
-        let tmp = file.with_extension("json.tmp");
-        let _ = std::fs::remove_file(&tmp);
-        {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, file).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
-    }
-
-    /// Read one announcement, refusing a file that isn't this user's or that others can read
-    /// (the token is in it).
-    pub fn read_announcement(file: &Path) -> Result<Announcement, String> {
-        use std::io::Read;
-        let shown = file.display();
-        let meta = std::fs::symlink_metadata(file).map_err(|e| format!("{shown}: {e}"))?;
-        if !meta.is_file() {
-            return Err(format!("{shown} is not a regular file"));
-        }
-        if let Some(why) = untrusted(&meta, &shown.to_string()) {
-            return Err(why);
-        }
-        let mut text = String::new();
-        std::fs::File::open(file).and_then(|f| f.take(MAX_ANNOUNCEMENT).read_to_string(&mut text)).map_err(|e| format!("{shown}: {e}"))?;
-        let a: Announcement = serde_json::from_str(&text).map_err(|e| format!("{shown}: {e}"))?;
-        if a.format != FORMAT {
-            return Err(format!("{shown}: announcement format {} (this build reads {FORMAT})", a.format));
-        }
-        if a.token.len() != 64 || !a.token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("{shown}: malformed token"));
-        }
-        Ok(a)
-    }
-
-    /// Is process `pid` running? (A pid that can't be a process is not.)
-    pub fn pid_alive(pid: u32) -> bool {
-        let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) else { return false };
-        match rustix::process::test_kill_process(pid) {
-            Ok(()) => true,
-            // it exists but belongs to someone else: not one of ours, and not a stale file either
-            Err(e) => e == rustix::io::Errno::PERM,
-        }
-    }
-
-    /// Does the socket accept a connection? A dead app's socket file refuses, as does a socket
-    /// path that no longer exists.
-    pub fn socket_answers(socket: &Path) -> bool {
-        std::os::unix::net::UnixStream::connect(socket).is_ok()
-    }
-}
-
-#[cfg(unix)]
-pub use unix::{check_private_dir, ensure_private_dir, pid_alive, read_announcement, socket_answers, socket_path, write_announcement};
-
-/// One entry of the live directory that was not used, and why.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Skipped {
-    pub file: PathBuf,
-    pub why: String,
-}
-
-/// The apps running for this user in `dir`, plus the entries that were skipped (stale, wrong
-/// permissions, unreadable), oldest first. A directory that isn't private yields nothing.
-#[cfg(unix)]
-pub fn running(dir: &Path) -> (Vec<Announcement>, Vec<Skipped>) {
-    let mut live = Vec::new();
-    let mut skipped = Vec::new();
-    if let Err(why) = check_private_dir(dir) {
-        if std::fs::symlink_metadata(dir).is_ok() {
-            skipped.push(Skipped { file: dir.to_path_buf(), why });
-        }
-        return (live, skipped);
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return (live, skipped) };
-    for e in entries.flatten() {
-        let file = e.path();
-        if file.extension().and_then(|x| x.to_str()) != Some("json") {
-            continue;
-        }
-        match read_announcement(&file) {
-            Ok(a) if !pid_alive(a.pid) => skipped.push(Skipped { file, why: format!("stale: process {} is not running", a.pid) }),
-            Ok(a) if !socket_answers(&a.socket) => skipped.push(Skipped { file, why: format!("stale: {} does not answer", a.socket.display()) }),
-            Ok(a) => live.push(a),
-            Err(why) => skipped.push(Skipped { file, why }),
-        }
-    }
-    live.sort_by_key(|a| (a.started_unix, a.pid));
-    (live, skipped)
-}
-
-/// Remove the announcements (and their sockets) of apps that are no longer running. Files that
-/// are not ours (another owner, wrong permissions) are left alone.
-#[cfg(unix)]
-pub fn remove_stale(dir: &Path) {
-    if check_private_dir(dir).is_err() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
-        let file = e.path();
-        if file.extension().and_then(|x| x.to_str()) != Some("json") {
-            continue;
-        }
-        if let Ok(a) = read_announcement(&file)
-            && a.pid != std::process::id()
-            && (!pid_alive(a.pid) || !socket_answers(&a.socket))
-        {
-            let _ = std::fs::remove_file(&a.socket);
-            let _ = std::fs::remove_file(&file);
+impl LiveConfig {
+    pub fn new(data_dir: PathBuf, open_session: OpenSessionFn) -> Self {
+        LiveConfig {
+            data_dir,
+            when_closed: None,
+            launch: None,
+            launch_timeout: LAUNCH_TIMEOUT,
+            allowed: agents_allowed_now,
+            open_session,
+            default_folder: agents::default_folder(APP_NAME),
         }
     }
 }
 
-/// Do `a` and `b` name the same project file? Compared as written first, then with symlinks and
-/// `.`/`..` resolved, so `./p.fcproj` and its absolute path match.
-pub fn same_file(a: &str, b: &str) -> bool {
-    a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+/// A session without a window, and the folders it was made for.
+pub struct Headless {
+    pub session: Arc<Mutex<Session>>,
+    pub folders: HeadlessFolders,
 }
 
-#[cfg(all(test, unix))]
-mod tests;
+/// Where a tool call goes once [`Live::resolve`] has run.
+#[derive(Clone)]
+pub enum Target {
+    Window(Arc<BridgeClient>),
+    Headless(Arc<Headless>),
+}
+
+impl From<Route<Arc<BridgeClient>, Arc<Headless>>> for Target {
+    fn from(route: Route<Arc<BridgeClient>, Arc<Headless>>) -> Self {
+        match route {
+            Route::Window(b) => Target::Window(b),
+            Route::Headless(h) => Target::Headless(h),
+        }
+    }
+}
+
+type Shared = agents::Live<Arc<BridgeClient>, Arc<Headless>>;
+
+pub struct Live {
+    shared: Arc<Shared>,
+    /// The app's data folder and default agent folder, for [`Self::window_folders`].
+    data_dir: PathBuf,
+    default_folder: Option<PathBuf>,
+}
+
+impl Live {
+    pub fn new(cfg: LiveConfig) -> Self {
+        let LiveConfig { data_dir, when_closed, launch, launch_timeout, allowed, open_session, default_folder } = cfg;
+        let consent = move |dir: &Path| {
+            let integrations = read_integrations(dir);
+            Consent::new(allowed(&integrations), integrations.agents)
+        };
+        let connect = |w: &Window| BridgeClient::signed_in(w.addr(), w.token.clone()).map(Arc::new).map_err(|e| e.to_string());
+        let headless = move |folders: &HeadlessFolders| {
+            let session = open_session()?;
+            Ok(Arc::new(Headless { session: Arc::new(Mutex::new(session)), folders: folders.clone() }))
+        };
+        let mut shared = agents::LiveConfig::new(APP_NAME, data_dir.clone(), consent, connect, headless);
+        shared.when_closed = when_closed;
+        shared.launch = launch;
+        shared.launch_timeout = launch_timeout;
+        shared.default_folder = default_folder.clone();
+        Live { shared: Arc::new(agents::Live::new(shared)), data_dir, default_folder }
+    }
+
+    /// The route the last [`Self::resolve`] chose, if any.
+    pub fn current(&self) -> Option<Target> {
+        self.shared.current().map(Target::from)
+    }
+
+    /// Find the app (or apply the closed-app choice) before a tool call. The error is the tool's
+    /// result: it tells the agent, and through it the person, what to do. The lookup blocks (file
+    /// reads, a loopback probe, polling while the app starts), so it runs off the async runtime.
+    pub async fn resolve(&self) -> Result<Target, String> {
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || shared.resolve().map(Target::from)).await.map_err(|e| format!("task failed: {e}"))?
+    }
+
+    /// The folders the open window gives agents: its saved agent folders, the default agent folder
+    /// for an empty one (`AgentSettings::folders_with`). Reads the settings file off the runtime.
+    pub async fn window_folders(&self) -> Result<AgentFolders, String> {
+        let (dir, default) = (self.data_dir.clone(), self.default_folder.clone());
+        tokio::task::spawn_blocking(move || read_agent_settings(&dir).folders_with(default.as_deref())).await.map_err(|e| format!("task failed: {e}"))
+    }
+}
+
+/// How to start the desktop app that ships with the CLI at `cli` (detached, with no standard
+/// streams: the CLI's carry the MCP protocol, and the app must outlive the MCP client).
+pub fn launcher(cli: &Path) -> Option<LaunchFn> {
+    agents::launcher(cli, APP_EXE)
+}
