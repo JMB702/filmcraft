@@ -1,19 +1,25 @@
-//! Review links (File ▸ Share for Review…): render a sequence for the web, share it as a private
+//! Review links (File ▸ Submit for Review…): render a sequence for the web, share it as a private
 //! link served by the review server, and turn reviewers' comments into markers on that sequence.
+//! File ▸ Resubmit for Review… puts a new render of the same sequence on the same link, with its
+//! comments ([`resubmit`]).
 //!
 //! The server (`filmcraft-review`, its own process) only writes comments to disk. This module
 //! reads them: [`sync`] applies every comment event not yet in the share's ledger to the open
 //! project, one undo step each, so a remote marker can be undone and auto-save covers it. Comments
 //! for a project that is not open wait on disk and are applied when it opens. The marker's web
 //! address is the comment's link (`…#c=<comment id>`), which is how later edits and deletes find it.
+//!
+//! A note is done or not done. The comment log holds which (the page and [`mark_done`] both write
+//! it there), and its marker shows it: red until it is done, then green with a check in its name.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use filmcraft_project::{ItemId, Label, Marker, MarkerId, MarkerKind};
-use filmcraft_review::model::{CommentEvent, EventKind, Rendition, SHARE_FORMAT, ShareRecord};
-use filmcraft_review::store::{Bind, ReviewConfig, ReviewDir, now_unix};
+use filmcraft_project::{HexColor, ItemId, Label, Marker, MarkerId, MarkerKind};
+use filmcraft_review::model::{Comment, CommentEvent, EventKind, Rendition, SHARE_FORMAT, ShareRecord, fold};
+pub use filmcraft_review::store::ReviewDir;
+use filmcraft_review::store::{Bind, ReviewConfig, now_unix};
 use filmcraft_review::{text, timing, token};
 use filmcraft_time::{Tick, TimeRange};
 use serde_json::{Value, json};
@@ -23,6 +29,15 @@ use crate::panels::Level;
 use crate::{EngineError, Event, Result, Session};
 
 const CMD: &str = "review.share";
+const RESUBMIT: &str = "review.resubmit";
+const MARK: &str = "review.markDone";
+
+/// The colour of a note that is not done (red), and of one that is (green). The review page uses
+/// the same pair.
+pub const TODO: HexColor = HexColor([0xff, 0x5c, 0x5c]);
+pub const DONE: HexColor = HexColor([0x3e, 0xcf, 0x7a]);
+/// What a done note's marker name starts with, so colour is not the only sign.
+const CHECK: &str = "✓ ";
 
 /// Starts the review server (or finds it running) for a Review folder. Installed by the desktop
 /// app, which knows its own executable.
@@ -54,6 +69,9 @@ struct PendingRender {
     current: Option<(Rendition, u64)>,
     sequence: ItemId,
     range: TimeRange,
+    /// A resubmit: the share as it will be once every file is rendered. Until then the link keeps
+    /// showing the cut it has.
+    next: Option<ShareRecord>,
 }
 
 impl ReviewRuntime {
@@ -120,36 +138,27 @@ fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// `review.share`: render the sequence for the web and make a link.
-pub fn share(s: &mut Session, p: &Value) -> Result<Value> {
-    let d = dir(s, CMD)?;
-    let project_path = s.path.clone().ok_or_else(|| bad(CMD, "save the project first: review comments come back to its file"))?;
-    let seq = match u64_p(p, "sequence") {
-        Some(id) => ItemId(id),
-        None => s.state.active_sequence.ok_or(EngineError::NoSequence)?,
-    };
+/// The share record for the sequence and range a command names, without an id or a token.
+fn plan(s: &Session, p: &Value, cmd: &str, seq: ItemId) -> Result<(ShareRecord, TimeRange)> {
+    let project_path = s.path.clone().ok_or_else(|| bad(cmd, "save the project first: review comments come back to its file"))?;
     let project = s.project.clone();
-    let q = project.sequence(seq).ok_or_else(|| bad(CMD, "no such sequence"))?;
+    let q = project.sequence(seq).ok_or_else(|| bad(cmd, "no such sequence"))?;
     let title = project.item(seq).map(|i| i.name.clone()).unwrap_or_else(|| "Sequence".into());
     let rate = q.settings.frame_rate;
     let fd = rate.frame_duration();
     let range = match str_p(p, "range") {
         None | Some("entire") => TimeRange::from_bounds(Tick::ZERO, q.duration().max(fd)),
-        Some("inOut") => filmcraft_export::export_range(&project, seq, &filmcraft_export::ExportSettings::default()).map_err(|e| bad(CMD, e.to_string()))?,
-        Some(other) => return Err(bad(CMD, format!("range `{other}`: entire | inOut"))),
+        Some("inOut") => filmcraft_export::export_range(&project, seq, &filmcraft_export::ExportSettings::default()).map_err(|e| bad(cmd, e.to_string()))?,
+        Some(other) => return Err(bad(cmd, format!("range `{other}`: entire | inOut"))),
     };
-    let end = range.start.0.checked_add(range.duration.0).ok_or_else(|| bad(CMD, "the sequence is too long"))?;
+    let end = range.start.0.checked_add(range.duration.0).ok_or_else(|| bad(cmd, "the sequence is too long"))?;
     let frames = rate.frame_at(Tick(end.saturating_sub(1))).saturating_sub(rate.frame_at(range.start)).saturating_add(1).max(1);
-    let cfg = d.config();
-    let days = u64_p(p, "expiresDays").map(|v| v.min(3650) as u32).unwrap_or(cfg.expire_days);
+    let days = u64_p(p, "expiresDays").map(|v| v.min(3650) as u32).unwrap_or(dir(s, cmd)?.config().expire_days);
     let now = now_unix();
-    let token = token::new_token().map_err(|e| bad(CMD, format!("no random source: {e}")))?;
-    let id = token::new_id().map_err(|e| bad(CMD, format!("no random source: {e}")))?;
-    let rends = renditions(q.settings.width, q.settings.height);
     let record = ShareRecord {
         format: SHARE_FORMAT,
-        id: id.clone(),
-        token,
+        id: String::new(),
+        token: String::new(),
         title,
         project: project_path,
         sequence: seq.0,
@@ -161,18 +170,27 @@ pub fn share(s: &mut Session, p: &Value) -> Result<Value> {
         duration_frames: frames,
         width: q.settings.width,
         height: q.settings.height,
-        renditions: rends.clone(),
+        renditions: renditions(q.settings.width, q.settings.height),
         created_unix: now,
         expires_unix: (days > 0).then(|| now.saturating_add(i64::from(days) * 86_400)),
         revoked: false,
+        revision: 0,
+        submitted_unix: None,
     };
-    d.ensure().map_err(|e| bad(CMD, format!("{}: {e}", d.root().display())))?;
-    d.save_share(&record).map_err(|e| bad(CMD, format!("could not save the share: {e}")))?;
-    let mut pending = PendingRender { share: id.clone(), queue: rends.clone(), current: None, sequence: seq, range };
-    let job = start_next(s, &d, &mut pending)?;
-    s.review.renders.push(pending);
-    let server = match s.review.launcher.clone() {
-        Some(l) => match l(&d) {
+    Ok((record, range))
+}
+
+fn sequence_p(s: &Session, p: &Value) -> Result<ItemId> {
+    match u64_p(p, "sequence") {
+        Some(id) => Ok(ItemId(id)),
+        None => s.state.active_sequence.ok_or(EngineError::NoSequence),
+    }
+}
+
+/// Make sure the review server runs. Returns what to report.
+fn launch(s: &mut Session, d: &ReviewDir) -> String {
+    match s.review.launcher.clone() {
+        Some(l) => match l(d) {
             Ok(()) => "running".to_string(),
             Err(e) => {
                 s.log.push(Level::Error, "review", format!("The review server did not start: {e}"));
@@ -180,22 +198,141 @@ pub fn share(s: &mut Session, p: &Value) -> Result<Value> {
             }
         },
         None => "not started (no server in this host)".into(),
-    };
-    let url = link(&cfg, &record);
+    }
+}
+
+/// `review.share`: render the sequence for the web and make a link.
+pub fn share(s: &mut Session, p: &Value) -> Result<Value> {
+    let d = dir(s, CMD)?;
+    let seq = sequence_p(s, p)?;
+    let (mut record, range) = plan(s, p, CMD, seq)?;
+    record.token = token::new_token().map_err(|e| bad(CMD, format!("no random source: {e}")))?;
+    record.id = token::new_id().map_err(|e| bad(CMD, format!("no random source: {e}")))?;
+    let id = record.id.clone();
+    d.ensure().map_err(|e| bad(CMD, format!("{}: {e}", d.root().display())))?;
+    d.save_share(&record).map_err(|e| bad(CMD, format!("could not save the share: {e}")))?;
+    let mut pending = PendingRender { share: id.clone(), queue: record.renditions.clone(), current: None, sequence: seq, range, next: None };
+    let job = start_next(s, &d, &mut pending)?;
+    s.review.renders.push(pending);
+    let server = launch(s, &d);
+    let url = link(&d.config(), &record);
     s.events.push(Event::CopyText(url.clone()));
     s.events.push(Event::Toast { message: format!("Review link copied. Rendering {} for the web…", record.title), error: false });
-    s.log.push(Level::Info, "review", format!("Shared {} for review: {url}", record.title));
+    s.log.push(Level::Info, "review", format!("Submitted {} for review: {url}", record.title));
     Ok(json!({
         "link": url,
         "share": id,
         "sequence": seq.0,
-        "frames": frames,
-        "renditions": rends,
+        "frames": record.duration_frames,
+        "renditions": record.renditions,
+        "revision": 0,
         "job": job,
         "server": server,
         "expiresUnix": record.expires_unix,
         "copied": true,
     }))
+}
+
+/// `review.resubmit`: render the sequence again and put it on the link it already has. The link,
+/// its comments and which of them are done stay; the cut on it changes when every file is
+/// rendered, and the comments move to where their markers are now.
+pub fn resubmit(s: &mut Session, p: &Value) -> Result<Value> {
+    let d = dir(s, RESUBMIT)?;
+    let path = s.path.clone().ok_or_else(|| bad(RESUBMIT, "save the project first"))?;
+    let old = match str_p(p, "share") {
+        Some(id) => d.load_share(id).map_err(|e| bad(RESUBMIT, format!("share {id}: {e}")))?,
+        None => {
+            let seq = sequence_p(s, p)?;
+            d.shares()
+                .into_iter()
+                .rfind(|sh| !sh.revoked && sh.sequence == seq.0 && same_file(&sh.project, &path))
+                .ok_or_else(|| bad(RESUBMIT, "this sequence has no review link yet; use Submit for Review"))?
+        }
+    };
+    if old.revoked {
+        return Err(bad(RESUBMIT, "that review link was revoked; use Submit for Review"));
+    }
+    if !same_file(&old.project, &path) {
+        return Err(bad(RESUBMIT, format!("that review link belongs to {}, which is not the open project", old.project)));
+    }
+    if s.review.renders.iter().any(|r| r.share == old.id) {
+        return Err(bad(RESUBMIT, "this link is still rendering"));
+    }
+    let seq = ItemId(old.sequence);
+    let (fresh, range) = plan(s, p, RESUBMIT, seq)?;
+    let next = ShareRecord {
+        id: old.id.clone(),
+        token: old.token.clone(),
+        created_unix: old.created_unix,
+        revision: old.revision.saturating_add(1),
+        submitted_unix: Some(fresh.created_unix),
+        ..fresh
+    };
+    let mut pending = PendingRender { share: old.id.clone(), queue: next.renditions.clone(), current: None, sequence: seq, range, next: Some(next.clone()) };
+    let job = start_next(s, &d, &mut pending)?;
+    s.review.renders.push(pending);
+    let server = launch(s, &d);
+    let url = link(&d.config(), &next);
+    s.events.push(Event::CopyText(url.clone()));
+    s.events.push(Event::Toast { message: format!("Rendering {} again for the same review link…", next.title), error: false });
+    s.log.push(Level::Info, "review", format!("Resubmitting {} for review: {url}", next.title));
+    let comments = fold(&d.read_events(&next.id).unwrap_or_default());
+    Ok(json!({
+        "link": url,
+        "share": next.id,
+        "sequence": seq.0,
+        "frames": next.duration_frames,
+        "renditions": next.renditions,
+        "revision": next.revision,
+        "comments": comments.len(),
+        "open": comments.iter().filter(|c| !c.done).count(),
+        "job": job,
+        "server": server,
+        "expiresUnix": next.expires_unix,
+        "copied": true,
+    }))
+}
+
+/// Every file of a resubmit is rendered: put the new cut on the link, move the comments to where
+/// their markers are in it, and remove the old cut's files.
+fn publish(s: &mut Session, d: &ReviewDir, r: &PendingRender, next: &ShareRecord) -> std::io::Result<()> {
+    let old = d.load_share(&r.share)?;
+    // a link revoked while it rendered stays revoked
+    d.save_share(&ShareRecord { revoked: old.revoked, ..next.clone() })?;
+    for rend in &old.renditions {
+        if let Some(p) = d.media_path(&old.id, &rend.name, old.revision) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    let Some(rate) = timing::rate(next.rate_num, next.rate_den) else { return Ok(()) };
+    let open = s.path.as_deref().is_some_and(|p| same_file(p, &next.project));
+    let markers = s.project.sequence(r.sequence).filter(|_| open).map(|q| q.markers.clone()).unwrap_or_default();
+    let last = next.duration_frames.saturating_sub(1).max(0);
+    for c in fold(&d.read_events(&next.id)?) {
+        let tag = comment_tag(&c.id);
+        let at = markers.iter().find(|m| m.url.ends_with(&tag)).map(|m| rate.frame_at(Tick(m.start.0.saturating_sub(next.range_start))));
+        let frame = at.unwrap_or(c.frame).clamp(0, last);
+        if frame != c.frame {
+            append(d, &next.id, EventKind::Move, &c.id, "", frame)?;
+        }
+    }
+    Ok(())
+}
+
+/// Add an event of the app's own to a share's log.
+fn append(d: &ReviewDir, share: &str, kind: EventKind, comment: &str, author: &str, frame: i64) -> std::io::Result<()> {
+    let id = token::new_id().map_err(std::io::Error::other)?;
+    let ev = CommentEvent {
+        id,
+        kind,
+        comment: comment.to_string(),
+        author: author.to_string(),
+        text: String::new(),
+        frame,
+        device: String::new(),
+        at_unix: now_unix(),
+    };
+    d.append_event(share, &ev)
 }
 
 /// Start the next rendition's export. Returns its job id (None when none are left).
@@ -242,7 +379,10 @@ pub fn poll(s: &mut Session) {
         match result {
             None => true,
             Some(Ok(_)) => {
-                let (Some(from), Some(to)) = (d.partial_media_path(&r.share, &rend.name), d.media_path(&r.share, &rend.name)) else { return false };
+                let revision = r.next.as_ref().map_or(0, |n| n.revision);
+                let (Some(from), Some(to)) = (d.partial_media_path(&r.share, &rend.name), d.media_path(&r.share, &rend.name, revision)) else {
+                    return false;
+                };
                 if let Err(e) = std::fs::rename(&from, &to) {
                     s.log.push(Level::Error, "review", format!("Review render {}: {e}", rend.name));
                     return false;
@@ -251,7 +391,15 @@ pub fn poll(s: &mut Session) {
                 match start_next(s, &d, r) {
                     Ok(Some(_)) => true,
                     Ok(None) => {
-                        s.events.push(Event::Toast { message: "Review video ready".into(), error: false });
+                        let next = r.next.take();
+                        match next.as_ref().map(|n| publish(s, &d, r, n)) {
+                            Some(Err(e)) => {
+                                s.log.push(Level::Error, "review", format!("The new cut could not be put on its review link: {e}"));
+                                s.events.push(Event::Toast { message: format!("Resubmit for Review failed: {e}"), error: true });
+                            }
+                            Some(Ok(())) => s.events.push(Event::Toast { message: "The review link has the new cut".into(), error: false }),
+                            None => s.events.push(Event::Toast { message: "Review video ready".into(), error: false }),
+                        }
                         false
                     }
                     Err(e) => {
@@ -271,24 +419,68 @@ pub fn poll(s: &mut Session) {
     s.review.renders = renders;
 }
 
-/// The marker a comment makes.
+/// The marker a comment makes: a note that is not done yet.
 fn marker_for(id: MarkerId, at: Tick, ev: &CommentEvent, url: String) -> Marker {
     Marker {
         url,
         author: ev.author.clone(),
-        custom_color: None,
+        custom_color: Some(TODO),
         id,
         start: at,
         duration: Tick::ZERO,
         name: text::marker_name(&ev.author, &ev.text),
         comment: ev.text.clone(),
         kind: MarkerKind::Comment,
-        color: Label::Cerulean,
+        color: Label::Rose,
     }
 }
 
 fn comment_tag(comment: &str) -> String {
     format!("#c={comment}")
+}
+
+/// The comment a marker came from, if it is a review comment's.
+fn comment_of(m: &Marker) -> Option<&str> {
+    m.url.rsplit_once("#c=").map(|(_, id)| id).filter(|id| text::is_hex(id, token::ID_HEX))
+}
+
+/// How a note's marker looks, done or not: its colour and name. `None`: it already looks so.
+fn look(m: &Marker, done: bool) -> Option<(HexColor, String)> {
+    let bare = m.name.strip_prefix(CHECK).unwrap_or(&m.name);
+    let name = if done && !bare.is_empty() { format!("{CHECK}{bare}") } else { bare.to_string() };
+    let color = if done { DONE } else { TODO };
+    (m.custom_color != Some(color) || m.name != name).then_some((color, name))
+}
+
+/// Whether a marker is a note that has been marked done.
+pub fn is_done(m: &Marker) -> bool {
+    m.custom_color == Some(DONE)
+}
+
+/// Give a sequence's markers the look of their notes (`done`: which markers are notes, and
+/// whether each is done). One undo step, shared by notes marked one after another.
+fn paint(s: &mut Session, seq: ItemId, done: impl Fn(&Marker) -> Option<bool>) -> Result<()> {
+    let Some(q) = s.project.sequence(seq) else { return Ok(()) };
+    let looks: HashMap<MarkerId, (HexColor, String)> = q.markers.iter().filter_map(|m| Some((m.id, look(m, done(m)?)?))).collect();
+    if looks.is_empty() {
+        return Ok(());
+    }
+    s.edit_merged("Review Notes Marked", "review.marks", |p, _| {
+        let q = p.sequence_mut(seq).ok_or(EngineError::NoSequence)?;
+        for m in &mut q.markers {
+            if let Some((color, name)) = looks.get(&m.id) {
+                m.custom_color = Some(*color);
+                m.name = name.clone();
+            }
+        }
+        Ok(())
+    })
+}
+
+/// [`paint`] for the notes of a share.
+fn paint_notes(s: &mut Session, seq: ItemId, notes: &[Comment]) -> Result<()> {
+    let done: HashMap<String, bool> = notes.iter().map(|c| (c.id.clone(), c.done)).collect();
+    paint(s, seq, |m| done.get(comment_of(m)?).copied())
 }
 
 /// Apply one comment event to the sequence. `Ok(false)`: nothing to do (already there, or its
@@ -344,6 +536,10 @@ fn apply(s: &mut Session, share: &ShareRecord, seq: ItemId, ev: &CommentEvent, u
             })?;
             Ok(true)
         }
+        // `sync` gives the markers their notes' look once the events are in
+        EventKind::Done | EventKind::Reopen => Ok(existing.is_some()),
+        // the note's marker is where it was found
+        EventKind::Move => Ok(false),
     }
 }
 
@@ -367,7 +563,7 @@ pub fn sync(s: &mut Session) -> Result<Value> {
         // applied earlier in this session, but the ledger could not be written then
         let unsaved: Vec<String> =
             events.iter().filter(|e| s.review.applied_unsaved.contains(&e.id) && !ledger.contains(&e.id)).map(|e| e.id.clone()).collect();
-        let todo: Vec<CommentEvent> = events.into_iter().filter(|e| !ledger.contains(&e.id) && !s.review.applied_unsaved.contains(&e.id)).collect();
+        let todo: Vec<CommentEvent> = events.iter().filter(|e| !ledger.contains(&e.id) && !s.review.applied_unsaved.contains(&e.id)).cloned().collect();
         if todo.is_empty() && unsaved.is_empty() {
             continue;
         }
@@ -391,6 +587,11 @@ pub fn sync(s: &mut Session) -> Result<Value> {
             }
             ledger.insert(ev.id.clone());
         }
+        if !todo.is_empty()
+            && let Err(e) = paint_notes(s, seq, &fold(&events))
+        {
+            s.log.push(Level::Error, "review", format!("Review notes: {e}"));
+        }
         ledger.extend(unsaved.iter().cloned());
         match d.save_applied(&share.id, &ledger) {
             Ok(()) => s.review.applied_unsaved.retain(|e| !ledger.contains(e)),
@@ -403,11 +604,165 @@ pub fn sync(s: &mut Session) -> Result<Value> {
     Ok(json!({"applied": applied_n, "waiting": waiting}))
 }
 
+/// A note as `review.notes` reports it.
+fn note_json(s: &Session, sh: &ShareRecord, c: &Comment, marker: Option<&Marker>) -> Value {
+    let rate = timing::rate(sh.rate_num, sh.rate_den);
+    let base = rate.map(|r| timing::tc_base(r, sh.start_timecode, Tick(sh.range_start)));
+    json!({
+        "note": c.id,
+        "share": sh.id,
+        "sequence": sh.sequence,
+        "title": sh.title,
+        "author": c.author,
+        "text": c.text,
+        "frame": c.frame,
+        "timecode": rate.zip(base).map(|(r, b)| timing::timecode(r, sh.drop_frame, b, c.frame)),
+        "done": c.done,
+        "doneBy": c.done_by,
+        "atUnix": c.at_unix,
+        "marker": marker.map(|m| m.id.0),
+        "time": marker.map(|m| m.start.0),
+        "inProject": s.path.as_deref().is_some_and(|p| same_file(&sh.project, p)),
+    })
+}
+
+/// `review.notes`: the notes on a sequence (the active one; `sequence`, `share` or `project: true`
+/// for every sequence of the project) and which are done: the comments of its links, and the
+/// comment markers placed by hand.
+pub fn notes(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "review.notes";
+    let d = dir(s, cmd)?;
+    let status = match str_p(p, "status") {
+        None | Some("all") => None,
+        Some("open") => Some(false),
+        Some("done") => Some(true),
+        Some(other) => return Err(bad(cmd, format!("status `{other}`: all | open | done"))),
+    };
+    let share = str_p(p, "share");
+    let whole = bool_p(p, "project").unwrap_or(false);
+    let seq = if share.is_some() || whole { None } else { Some(sequence_p(s, p)?) };
+    let path = s.path.clone();
+    let mut out = Vec::new();
+    let (mut open, mut done) = (0u64, 0u64);
+    let mut count = |is: bool| {
+        if is {
+            done += 1
+        } else {
+            open += 1
+        }
+        status.is_none_or(|want| want == is)
+    };
+    for sh in d.shares() {
+        let wanted = match (share, seq) {
+            (Some(id), _) => sh.id == id,
+            (None, Some(q)) => sh.sequence == q.0 && path.as_deref().is_some_and(|p| same_file(&sh.project, p)),
+            (None, None) => path.as_deref().is_some_and(|p| same_file(&sh.project, p)),
+        };
+        if !wanted {
+            continue;
+        }
+        let markers = s.project.sequence(ItemId(sh.sequence)).map(|q| q.markers.clone()).unwrap_or_default();
+        for c in fold(&d.read_events(&sh.id).unwrap_or_default()) {
+            if count(c.done) {
+                out.push(note_json(s, &sh, &c, markers.iter().find(|m| comment_of(m) == Some(c.id.as_str()))));
+            }
+        }
+    }
+    if let Some(q) = seq.and_then(|id| s.project.sequence(id)) {
+        let clock = q.clock();
+        for m in q.markers.iter().filter(|m| m.kind == MarkerKind::Comment && comment_of(m).is_none()) {
+            let is = is_done(m);
+            if count(is) {
+                out.push(json!({
+                    "marker": m.id.0,
+                    "sequence": seq.map(|q| q.0),
+                    "author": m.author,
+                    "name": m.name,
+                    "text": m.comment,
+                    "time": m.start.0,
+                    "timecode": clock.timecode(m.start),
+                    "done": is,
+                }));
+            }
+        }
+    }
+    Ok(json!({ "notes": out, "open": open, "done": done }))
+}
+
+fn ids_p<'a>(p: &'a Value, one: &str, many: &str) -> Vec<&'a Value> {
+    let list = p.get(many).and_then(Value::as_array).map(|a| a.iter().collect::<Vec<_>>()).unwrap_or_default();
+    p.get(one).filter(|v| !v.is_null()).into_iter().chain(list).collect()
+}
+
+/// `review.markDone`: mark notes done (or, with `done: false`, not done after all). It is written
+/// to the comment log, so the review page shows it, and the notes' markers turn green (or red). A
+/// marker placed by hand has no comment and only changes its look.
+pub fn mark_done(s: &mut Session, p: &Value) -> Result<Value> {
+    let d = dir(s, MARK)?;
+    let done = bool_p(p, "done").unwrap_or(true);
+    let by = str_p(p, "by").and_then(|b| text::clean(b, text::MAX_NAME, true)).unwrap_or_default();
+    let mut ids = BTreeSet::new();
+    for v in ids_p(p, "note", "notes") {
+        let id = v.as_str().filter(|id| text::is_hex(id, token::ID_HEX)).ok_or_else(|| bad(MARK, format!("note {v}: not a note id (see review.notes)")))?;
+        ids.insert(id.to_string());
+    }
+    let mut by_hand = BTreeSet::new();
+    let marker_ids = ids_p(p, "marker", "markers");
+    let seq = if marker_ids.is_empty() { None } else { Some(sequence_p(s, p)?) };
+    if let Some(seq) = seq {
+        let q = s.project.sequence(seq).ok_or_else(|| bad(MARK, "no such sequence"))?;
+        for v in marker_ids {
+            let m = v.as_u64().and_then(|id| q.markers.iter().find(|m| m.id.0 == id)).ok_or_else(|| bad(MARK, format!("no marker {v} in that sequence")))?;
+            match comment_of(m) {
+                Some(id) => ids.insert(id.to_string()),
+                None => by_hand.insert(m.id),
+            };
+        }
+    }
+    if ids.is_empty() && by_hand.is_empty() {
+        return Err(bad(MARK, "need `note`, `notes`, `marker` or `markers`"));
+    }
+    // every note is found before any is written
+    let mut found: Vec<(ShareRecord, Comment)> = Vec::new();
+    for sh in d.shares() {
+        for c in fold(&d.read_events(&sh.id).unwrap_or_default()) {
+            if ids.contains(&c.id) {
+                found.push((sh.clone(), c));
+            }
+        }
+    }
+    let missing: Vec<&String> = ids.iter().filter(|id| !found.iter().any(|(_, c)| c.id == **id)).collect();
+    if !missing.is_empty() {
+        return Err(bad(MARK, format!("no such note: {missing:?}")));
+    }
+    let kind = if done { EventKind::Done } else { EventKind::Reopen };
+    let mut changed = 0u64;
+    for (sh, c) in found.iter().filter(|(_, c)| c.done != done) {
+        append(&d, &sh.id, kind, &c.id, &by, 0).map_err(|e| bad(MARK, format!("could not save: {e}")))?;
+        changed += 1;
+    }
+    sync(s)?;
+    // a note whose marker was recoloured (or undone) since gets its look back
+    if let Some(path) = s.path.clone() {
+        let shares: BTreeSet<&str> = found.iter().filter(|(sh, _)| same_file(&sh.project, &path)).map(|(sh, _)| sh.id.as_str()).collect();
+        for (sh, _) in &found {
+            if shares.contains(sh.id.as_str()) {
+                paint_notes(s, ItemId(sh.sequence), &fold(&d.read_events(&sh.id).unwrap_or_default()))?;
+            }
+        }
+    }
+    if let Some(seq) = seq {
+        paint(s, seq, |m| by_hand.contains(&m.id).then_some(done))?;
+    }
+    Ok(json!({ "done": done, "notes": ids, "markers": by_hand.iter().map(|m| m.0).collect::<Vec<_>>(), "changed": changed }))
+}
+
 fn share_json(cfg: &ReviewConfig, d: &ReviewDir, sh: &ShareRecord, now: i64) -> Value {
     let events = d.read_events(&sh.id).unwrap_or_default();
-    let comments = filmcraft_review::model::fold(&events).len();
+    let comments = fold(&events);
     let applied = d.applied(&sh.id);
-    let ready: Vec<&str> = sh.renditions.iter().filter(|r| d.media_path(&sh.id, &r.name).is_some_and(|p| p.is_file())).map(|r| r.name.as_str()).collect();
+    let ready: Vec<&str> =
+        sh.renditions.iter().filter(|r| d.media_path(&sh.id, &r.name, sh.revision).is_some_and(|p| p.is_file())).map(|r| r.name.as_str()).collect();
     json!({
         "share": sh.id,
         "title": sh.title,
@@ -418,7 +773,10 @@ fn share_json(cfg: &ReviewConfig, d: &ReviewDir, sh: &ShareRecord, now: i64) -> 
         "expiresUnix": sh.expires_unix,
         "revoked": sh.revoked,
         "live": sh.is_live(now),
-        "comments": comments,
+        "comments": comments.len(),
+        "open": comments.iter().filter(|c| !c.done).count(),
+        "revision": sh.revision,
+        "submittedUnix": sh.submitted(),
         "pending": events.iter().filter(|e| !applied.contains(&e.id)).count(),
         "ready": ready,
     })
@@ -431,8 +789,11 @@ pub fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let all = bool_p(p, "all").unwrap_or(false);
     let now = now_unix();
     let path = s.path.clone();
-    let v: Vec<Value> =
+    let mut v: Vec<Value> =
         d.shares().iter().filter(|sh| all || path.as_deref().is_some_and(|p| same_file(&sh.project, p))).map(|sh| share_json(&cfg, &d, sh, now)).collect();
+    for sh in &mut v {
+        sh["rendering"] = json!(s.review.renders.iter().any(|r| sh["share"] == r.share.as_str()));
+    }
     Ok(json!({ "shares": v, "folder": path_str(d.root()) }))
 }
 

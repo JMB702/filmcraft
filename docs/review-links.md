@@ -1,9 +1,13 @@
 # Review links
 
-**File ▸ Share for Review…** (`review.share`) renders a sequence for the web and gives a private
+**File ▸ Submit for Review…** (`review.share`) renders a sequence for the web and gives a private
 link. Reviewers open it on a phone or a computer, watch, and leave comments at exact frames. Each
 comment becomes a marker on the sequence in the running app, with no reload. It is self-hosted:
 the video and the comments stay on this machine.
+
+**File ▸ Resubmit for Review…** (`review.resubmit`) puts an updated version of the same sequence
+on the link it already has, with its comments. A new version in a sequence of its own is submitted
+instead, and gets a new link with no comments.
 
 ## How it works
 
@@ -18,7 +22,8 @@ FilmCraft app ── review.share ──► renders low/small/hd.mp4, writes sha
 
 - **The server is its own process** (the same executable, in its own process group). It keeps
   taking comments after FilmCraft quits and exits by itself 15 minutes after the last live link
-  ends. It only appends to `events.jsonl` and touches `Review/notify`; it never opens a project and
+  ends. It only appends to `events.jsonl` and touches `Review/notify` (the app appends to the log
+  too: what `review.markDone` and `review.resubmit` do to a comment); it never opens a project and
   never exposes or proxies the control channel.
 - **The app applies comments.** A file watcher on `Review/notify` wakes the UI, which runs
   `review.sync`: every event not yet in the share's ledger (`applied.json`) is applied to the open
@@ -28,8 +33,28 @@ FilmCraft app ── review.share ──► renders low/small/hd.mp4, writes sha
 - **Comments wait for their project.** A comment for a project that is not open, or whose
   sequence is gone, stays on disk and is applied when that project opens.
 - **Marker format.** Name: `<reviewer>: <first six words>…`; comment: the full text; colour:
-  Cerulean; kind: Comment; author: the reviewer; web link: `<link>#c=<comment id>`. Edits and
+  red (not done), or green with a `✓` in front of the name (done); kind: Comment; author: the reviewer; web link: `<link>#c=<comment id>`. Edits and
   deletes from the reviewer find the marker by that link.
+
+## Notes: done or not done
+
+A comment is a note that is done or not done. Anyone with the link can tick it on the page (and
+untick it), FilmCraft has the same tick in the Markers panel and in a marker's menu, and an agent
+uses `review.markDone`. All three write to the comment log, so they agree: the page shows the tick
+and who made it, and the marker is red until the note is done and green after. The scrub bar's
+ticks have the same two colours. Notes marked one after another are one undo step in the project.
+
+Comment markers placed by hand on a sequence are notes too: they start red and `review.markDone`
+takes them by marker id. They are not on the review page.
+
+## Resubmitting
+
+`review.resubmit` renders into the share that the sequence's newest link uses. The link, the
+comments and which of them are done stay. The link keeps showing the cut it has until every file of
+the new one is rendered; then `share.json` gets the new `revision` and the old files go. A failed
+render leaves the old cut. A page open meanwhile offers the new cut as a button, and loads it when
+tapped. Each comment moves to where its marker is in the new cut (a `move` event), so notes follow
+trims when markers ripple; one whose marker is gone keeps its frame, inside the new length.
 
 ## Files
 
@@ -43,13 +68,16 @@ Under `<data dir>/Review/` (folders 0700, files 0600):
 | `shares/<id>/share.json` | the share: token, project path, sequence id, frame rate, start timecode, range, expiry, revoked |
 | `shares/<id>/events.jsonl` | the comment log (append-only, fsync before the reply) |
 | `shares/<id>/applied.json` | ids of the events this machine's app has applied |
-| `shares/<id>/low.mp4`, `small.mp4`, `hd.mp4` | the renders (`*.partial.mp4` while encoding) |
+| `shares/<id>/media/low.mp4`, `small.mp4`, `hd.mp4` | the renders (`*.partial.mp4` while encoding, `*.r<n>.mp4` for resubmission n) |
 
 ## Commands
 
 | Command | Params | Does |
 |---|---|---|
 | `review.share` | `{"sequence"?, "range": "entire"\|"inOut", "expiresDays"?}` | render, start the server, return `{link, share, …}` and copy the link |
+| `review.resubmit` | `{"sequence"? \| "share"?, "range"?, "expiresDays"?}` | render again onto the link it has; comments stay. `review.list` shows the new `revision` once it is up |
+| `review.notes` | `{"sequence"? \| "share"? \| "project": true, "status": "all"\|"open"\|"done"}` | the notes and which are done, with the ids to mark them by |
+| `review.markDone` | `{"note" \| "notes" \| "marker" \| "markers", "sequence"?, "done": true, "by"?}` | mark notes done (`done: false`: not done); all ids are checked before any is marked |
 | `review.list` | `{"all": false}` | shares of the open project (`all`: every share) |
 | `review.revoke` | `{"share"}` | the link stops working at once |
 | `review.sync` | `{}` | apply waiting comments now (the app also does this by itself) |
@@ -61,7 +89,7 @@ The project must be saved first (comments are matched to it by path).
 ## Delivery
 
 Three progressive H.264/AAC MP4 files with the movie header first (faststart), served with HTTP
-Range and cached as immutable (a new version is a new link), rendered smallest first so the link
+Range and cached as immutable (the address carries the revision, and an older one's is gone), rendered smallest first so the link
 plays as soon as the lightest is done: **low** (fits 640×360, about 0.5 Mb/s, for a weak phone
 signal), **small** (fits 960×540, about 1.4 Mb/s, for phones) and **hd** (fits 1920×1080, about
 6 Mb/s). Links made before `low` existed have only small and hd, and work as before.
@@ -136,8 +164,8 @@ and a form with a typed timecode. The scripted page (`apps/filmcraft-review-web`
 wasm with `wasm-bindgen` and `web-sys`) adds its own transport under the video, so nothing covers
 the picture: the scrub bar (a tick per comment, the buffered stretch drawn lighter) with full
 screen beside it and the sequence timecode under it, then a thumb-sized play row (play in the
-middle, a one-frame step each side, the ten-second jumps at the ends; 56 px targets 12 px apart).
-Keys: Space or K play, J and L jump ten seconds, arrows step frames. The controls take their state
+middle, a one-frame step each side, the five-second skips at the ends; 56 px targets 12 px apart).
+Keys: Space or K play, J and L skip five seconds, arrows step frames. The controls take their state
 from the video, not from the tap: a step or jump made before the video has loaded, during a seek
 or during a file switch is kept and applied; dragging the bar moves the playhead at once, seeks
 one request at a time and plays on afterwards if it was playing; play on the last frame starts
@@ -159,7 +187,9 @@ it is full size again. A wide video keeps its size. The comments' place in the s
 change while the picture shrinks, so they follow the finger at its own speed. Edit opens your comment in place: the whole text in a
 box that grows with it, the cursor at the end, Cancel and Save above it (Enter saves, Shift+Enter
 adds a line, Escape cancels). While it is open the composer steps aside so the box fits above the
-keyboard, and comments arriving meanwhile wait until it closes.
+keyboard, and comments arriving meanwhile wait until it closes. While the keyboard is up a button acts when the
+finger lifts off it: waiting for the browser's click would mean waiting for the keyboard to close,
+which moves the button, and the first tap would be lost.
 
 ```sh
 cargo xtask review-web                                  # → target/review-web
@@ -184,10 +214,12 @@ run.
 - `cargo test -p filmcraft-review`: frame mapping at broadcast rates, drop-frame timecode, typed
   timecode, tokens, the store, the comment fold, HTTP parsing (with a bit-flip fuzz), ranges, the
   server end to end (only a live token opens a share, a comment is on disk before the reply,
-  hostile comments, rate limits, edit and delete by the writing device only, one server per port).
+  hostile comments, rate limits, edit and delete by the writing device only, done and not done by
+  anyone with the link, a resubmitted cut with the old comments, one server per port).
 - `cargo test -p filmcraft-engine review_tests`: a comment becomes one undoable marker at its exact
   tick; comments wait for their project; edits and deletes follow; hostile frames and missing
-  sequences; `review.share` renders faststart files and copies the link; `review.config`
+  sequences; notes marked done from the app or the page and their markers; a resubmit keeping the
+  link, the comments and what is done; `review.share` renders faststart files and copies the link; `review.config`
   validation.
 - `cargo test -p filmcraft-review-web`: the page's decisions (rendition choice, stepping, scrub
   mapping, live event folding, stored values, the page's box around the on-screen keyboard).

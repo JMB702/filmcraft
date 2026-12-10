@@ -708,6 +708,30 @@ fn marker_editor_time_range_delete_and_source_owner() {
 }
 
 #[test]
+fn notes_are_ticked_off_in_the_markers_panel() {
+    use filmcraft_engine::review::is_done;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut d = Driver::demo();
+    d.harness.state_mut().session.review.dir = Some(filmcraft_engine::review::ReviewDir::new(tmp.path().join("Review")));
+    d.exec("markers.clearAll", json!({}));
+    let a = d.exec("markers.add", json!({"frame":10,"comment":"too slow"}))["marker"].as_u64().unwrap();
+    d.exec("markers.add", json!({"frame":20,"comment":"louder"}));
+    d.ok("ui.panel.show", json!({"panel":"Markers"}));
+    d.frames(3);
+    let done = |d: &mut Driver| d.app().session.active_sequence().unwrap().markers.iter().map(is_done).collect::<Vec<_>>();
+    assert_eq!(done(&mut d), [false, false]);
+    d.click(&format!("markers.done.{a}"));
+    assert_eq!(done(&mut d), [true, false]);
+    d.click(&format!("markers.done.{a}"));
+    assert_eq!(done(&mut d), [false, false]);
+    d.click("markers.selectAll");
+    d.click("markers.markDone");
+    assert_eq!(done(&mut d), [true, true]);
+    d.click("markers.markNotDone");
+    assert_eq!(done(&mut d), [false, false]);
+}
+
+#[test]
 fn marker_panel_search_selection_filters_and_palette_manager() {
     let mut d = Driver::demo();
     d.exec("markers.clearAll", json!({}));
@@ -1800,7 +1824,8 @@ fn timeline_marker_label_edits_only_the_clicked_marker_and_is_undoable() {
     d.snapshot("marker-colour-menu", "timeline.markerMenu.");
     d.click("timeline.markerMenu.color.Blue");
     let mut expected = before.clone();
-    expected.markers.iter_mut().find(|m| m.id.0 == target).unwrap().color = filmcraft_project::Label::Blue;
+    let marker = expected.markers.iter_mut().find(|m| m.id.0 == target).unwrap();
+    (marker.color, marker.custom_color) = (filmcraft_project::Label::Blue, None);
     let actual = d.app().session.active_sequence().unwrap().clone();
     assert_eq!(serde_json::to_value(&actual).unwrap(), serde_json::to_value(&expected).unwrap(), "only the chosen marker changes, not a selected clip");
     assert_eq!(d.app().session.history.undo.len(), undo + 1);

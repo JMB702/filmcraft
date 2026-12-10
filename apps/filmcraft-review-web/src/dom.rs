@@ -57,7 +57,11 @@ struct App {
     timing: Timing,
     renditions: Vec<Rendition>,
     current: usize,
+    /// The cut the page is showing (see `ShareInfo::revision`).
+    revision: u32,
     comments: Vec<Comment>,
+    /// Comments whose done tick is on its way to the server.
+    marking: Vec<String>,
     own: Vec<String>,
     own_key: String,
     device: String,
@@ -275,7 +279,9 @@ async fn run() -> Result<(), String> {
         timing,
         renditions: info.renditions,
         current,
+        revision: info.revision,
         comments: info.comments,
+        marking: Vec::new(),
         own,
         own_key,
         device,
@@ -397,7 +403,7 @@ impl App {
     /// Point the video at the current rendition, keeping the time (and playing) when switching.
     fn load_file(&mut self, keep: bool) {
         let Some(r) = self.renditions.get(self.current) else { return };
-        let src = format!("v/{}.mp4", r.name);
+        let src = logic::file_url(&r.name, self.revision);
         self.els.quality.set_text_content(Some(logic::quality_label(r)));
         let _ = self.els.quality.set_attribute("aria-label", &format!("Video quality: {} ({}p). Tap to switch.", logic::quality_label(r), r.height));
         let now = self.els.video.src();
@@ -428,7 +434,7 @@ impl App {
         self.draw();
     }
 
-    /// Jump by `seconds` (the ±10 s buttons, J and L), playing on if it was playing.
+    /// Jump by `seconds` (the skip buttons, J and L), playing on if it was playing.
     fn jump(&mut self, seconds: f64) {
         let f = self.timing.jump(self.frame(), seconds);
         self.go(f);
@@ -493,7 +499,7 @@ impl App {
         let keep = (self.position(), play || self.playing());
         let Some(r) = self.renditions.get(self.current) else { return };
         self.restore = Some(keep);
-        self.els.video.set_src(&format!("v/{}.mp4", r.name));
+        self.els.video.set_src(&logic::file_url(&r.name, self.revision));
         self.els.video.load();
         self.watch.reset(js_sys::Date::now());
     }
@@ -871,7 +877,7 @@ impl App {
     fn render_comments(&mut self) {
         if self.editing.is_some() {
             self.stale = true;
-            self.els.count.set_text_content(Some(&logic::count_label(self.comments.len())));
+            self.els.count.set_text_content(Some(&logic::count_label(&self.comments)));
             return;
         }
         self.stale = false;
@@ -884,7 +890,7 @@ impl App {
                 let _ = self.els.list.append_child(&li);
             }
             if let Ok(t) = doc.create_element("div") {
-                t.set_class_name(if mine { "tick mine" } else { "tick" });
+                t.set_class_name(if c.done { "tick done" } else { "tick" });
                 if let Ok(t) = t.dyn_into::<HtmlElement>() {
                     let _ = t.style().set_property("left", &format!("{:.3}%", self.timing.percent(c.frame)));
                     let _ = self.els.ticks.append_child(&t);
@@ -893,9 +899,12 @@ impl App {
         }
         // comments still waiting for a connection, after the posted ones
         for (n, q) in self.outbox.iter().enumerate() {
-            let c = Comment { id: format!("queued{n}"), author: q.name.clone(), text: q.text.clone(), frame: q.frame, at_unix: 0, edited: false };
+            let c = Comment { id: format!("queued{n}"), author: q.name.clone(), text: q.text.clone(), frame: q.frame, ..Default::default() };
             if let Ok(li) = comment_item(doc, &self.timing, &c, false) {
                 let _ = li.class_list().add_1("queued");
+                if let Ok(Some(b)) = li.query_selector(".ck") {
+                    b.remove();
+                }
                 if let Ok(w) = doc.create_element("p") {
                     w.set_class_name("sub");
                     w.set_text_content(Some("Waiting for a connection. It sends by itself."));
@@ -904,8 +913,49 @@ impl App {
                 let _ = self.els.list.append_child(&li);
             }
         }
-        self.els.count.set_text_content(Some(&logic::count_label(self.comments.len())));
+        self.els.count.set_text_content(Some(&logic::count_label(&self.comments)));
         self.els.empty.set_hidden(!self.comments.is_empty() || !self.outbox.is_empty());
+    }
+
+    /// Show a comment ticked done or not, keeping the keyboard on its tick if it was there.
+    fn mark_shown(&mut self, ev: &CommentEvent) {
+        let sel = format!("#c-{} .ck", ev.comment);
+        let on_tick = self.els.doc.active_element().is_some_and(|e| e.class_list().contains("ck"));
+        if logic::apply(&mut self.comments, ev) {
+            self.render_comments();
+        }
+        if on_tick
+            && let Ok(Some(b)) = self.els.doc.query_selector(&sel)
+            && let Ok(b) = b.dyn_into::<HtmlElement>()
+        {
+            let o = web_sys::FocusOptions::new();
+            o.set_prevent_scroll(true);
+            let _ = b.focus_with_options(&o);
+        }
+    }
+
+    /// The link now carries a newer cut: offer it, over the top of the page. Loading it is
+    /// the reviewer's tap, so a comment being written or a moment being watched is never lost.
+    fn offer_revision(&self, revision: u32) {
+        let doc = &self.els.doc;
+        if revision == self.revision || doc.get_element_by_id("newcut").is_some() {
+            return;
+        }
+        let made = doc.create_element("button").and_then(|b| {
+            b.set_id("newcut");
+            b.set_class_name("newcut");
+            b.set_attribute("type", "button")?;
+            b.set_text_content(Some("New cut ready. Tap to load it."));
+            Ok(b)
+        });
+        let Ok(b) = made else { return };
+        let win = self.win.clone();
+        listen(&b, "click", move |_: Event| {
+            let _ = win.location().reload();
+        });
+        if let Some(body) = doc.body() {
+            let _ = body.append_child(&b);
+        }
     }
 
     fn save_outbox(&self) {
@@ -1031,7 +1081,7 @@ impl App {
 /// One comment as a list item (text set as text, never as HTML).
 fn comment_item(doc: &Document, t: &Timing, c: &Comment, mine: bool) -> Result<Element, JsValue> {
     let li = doc.create_element("li")?;
-    li.set_class_name("c");
+    li.set_class_name(if c.done { "c done" } else { "c" });
     li.set_id(&format!("c-{}", c.id));
     li.set_attribute("data-frame", &c.frame.to_string())?;
     let h = doc.create_element("div")?;
@@ -1043,6 +1093,14 @@ fn comment_item(doc: &Document, t: &Timing, c: &Comment, mine: bool) -> Result<E
     at.set_class_name("at");
     at.set_attribute("href", &format!("#c-{}", c.id))?;
     at.set_text_content(Some(&t.timecode(c.frame)));
+    // the done tick, first in the row: a circle that fills with a check
+    let ck = doc.create_element("button")?;
+    ck.set_class_name("ck");
+    ck.set_attribute("type", "button")?;
+    ck.set_attribute("data-act", if c.done { "reopen" } else { "done" })?;
+    ck.set_attribute("aria-pressed", if c.done { "true" } else { "false" })?;
+    ck.set_attribute("aria-label", &format!("Done: {}", c.text.chars().take(60).collect::<String>()))?;
+    h.append_child(&ck)?;
     h.append_child(&who)?;
     h.append_child(&at)?;
     let p = doc.create_element("p")?;
@@ -1050,10 +1108,12 @@ fn comment_item(doc: &Document, t: &Timing, c: &Comment, mine: bool) -> Result<E
     p.set_text_content(Some(&c.text));
     li.append_child(&h)?;
     li.append_child(&p)?;
-    if c.edited {
+    let by = c.done.then(|| filmcraft_review::text::done_label(&c.done_by));
+    for (class, label) in [("sub", c.edited.then(|| "Edited".to_string())), ("sub st", by)] {
+        let Some(label) = label else { continue };
         let e = doc.create_element("p")?;
-        e.set_class_name("sub");
-        e.set_text_content(Some("Edited"));
+        e.set_class_name(class);
+        e.set_text_content(Some(&label));
         li.append_child(&e)?;
     }
     if mine {
@@ -1224,7 +1284,7 @@ fn wire_steps(app: &Shared) {
             });
         });
     }
-    for (id, seconds) in [("back10", -10.0f64), ("fwd10", 10.0)] {
+    for (id, seconds) in [("skipback", -logic::SKIP), ("skipfwd", logic::SKIP)] {
         let Some(Ok(b)) = with(app, |a| by_id::<HtmlElement>(&a.els.doc, id)) else { continue };
         let a2 = app.clone();
         listen(&b, "click", move |_: Event| {
@@ -1256,7 +1316,7 @@ fn wire_steps(app: &Shared) {
         });
     });
     // arrow keys step frames when not typing (Shift: ten frames); Space and K play and pause;
-    // J and L jump ten seconds back and forward
+    // J and L skip back and forward
     let Some(doc) = with(app, |a| a.els.doc.clone()) else { return };
     let a2 = app.clone();
     listen(&doc, "keydown", move |e: KeyboardEvent| {
@@ -1275,7 +1335,7 @@ fn wire_steps(app: &Shared) {
             }
             k @ ("j" | "J" | "l" | "L") if !e.ctrl_key() && !e.meta_key() => {
                 e.prevent_default();
-                let seconds = if k.eq_ignore_ascii_case("j") { -10.0 } else { 10.0 };
+                let seconds = if k.eq_ignore_ascii_case("j") { -logic::SKIP } else { logic::SKIP };
                 with(&a2, |a| a.jump(seconds));
                 return;
             }
@@ -1345,6 +1405,7 @@ fn wire_scrub(app: &Shared) {
 
 fn wire_list(app: &Shared) {
     let Some(list) = with(app, |a| a.els.list.clone()) else { return };
+    wire_taps(app, &list);
     let a2 = app.clone();
     listen(&list, "click", move |e: Event| {
         let Some(t) = e.target().and_then(|t| t.dyn_into::<Element>().ok()) else { return };
@@ -1363,6 +1424,7 @@ fn wire_list(app: &Shared) {
             Some("cancel") => {
                 with(&a2, |a| a.close_edit());
             }
+            Some(act @ ("done" | "reopen")) => mark_comment(&a2, id, act == "done"),
             Some(act) => change_comment(&a2, id, act.to_string()),
             None => {
                 let frame = li.get_attribute("data-frame").and_then(|f| f.parse::<i64>().ok()).unwrap_or(0);
@@ -1393,6 +1455,52 @@ fn wire_list(app: &Shared) {
             e.prevent_default();
             with(&a2, |a| a.close_edit());
         }
+    });
+}
+
+/// Tick a comment done, or not done after all. It shows at once and goes back if the server
+/// didn't take it.
+fn mark_comment(app: &Shared, id: String, done: bool) {
+    /// The event a tick makes, for the page's own list.
+    fn event(id: &str, done: bool, by: &str) -> CommentEvent {
+        use filmcraft_review::EventKind::{Done, Reopen};
+        CommentEvent {
+            id: String::new(),
+            kind: if done { Done } else { Reopen },
+            comment: id.to_string(),
+            author: by.to_string(),
+            text: String::new(),
+            frame: 0,
+            device: String::new(),
+            at_unix: 0,
+        }
+    }
+    let Some(Some((win, base, device, name, by))) = with(app, |a| {
+        if a.marking.contains(&id) {
+            return None;
+        }
+        let name = logic::clean_name(&a.els.name.value()).unwrap_or_default();
+        let by = a.comments.iter().find(|c| c.id == id)?.done_by.clone();
+        a.marking.push(id.clone());
+        a.mark_shown(&event(&id, done, &name));
+        Some((a.win.clone(), a.base.clone(), a.device.clone(), name, by))
+    }) else {
+        return;
+    };
+    let app = app.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let body = serde_json::json!({ "action": if done { "done" } else { "reopen" }, "device": device, "name": name });
+        let (status, text) = fetch(&win, &format!("{base}comments/{id}"), "POST", Some(&body.to_string())).await;
+        with(&app, |a| {
+            a.marking.retain(|x| *x != id);
+            if status == 200 {
+                a.set_status("", false);
+            } else {
+                a.mark_shown(&event(&id, !done, &by));
+                let msg = if status == 0 { "No connection, so that wasn't marked. Try again.".to_string() } else { logic::error_text(status, &text) };
+                a.set_status(&msg, true);
+            }
+        });
     });
 }
 
@@ -1453,8 +1561,31 @@ fn change_comment(app: &Shared, id: String, act: String) {
     });
 }
 
+/// Make a button press land at once while the on-screen keyboard is up. The browser handles a tap
+/// by closing the keyboard first, which moves the button from under the finger, so the press is
+/// lost and takes a second tap. Here the finger lifting off the button is the press, and the
+/// keyboard stays until the press has done its work.
+fn wire_taps(app: &Shared, target: &EventTarget) {
+    let app = app.clone();
+    listen(target, "touchend", move |e: web_sys::TouchEvent| {
+        // not cancelable: the touch scrolled the page
+        if !e.cancelable() || !with(&app, |a| a.touch_typing().is_some()).unwrap_or(false) {
+            return;
+        }
+        let Some(button) = e.target().and_then(|t| t.dyn_into::<Element>().ok()).and_then(|t| t.closest("button").ok().flatten()) else { return };
+        let (Some(touch), Ok(button)) = (e.changed_touches().get(0), button.dyn_into::<HtmlElement>()) else { return };
+        let (r, x, y) = (button.get_bounding_client_rect(), f64::from(touch.client_x()), f64::from(touch.client_y()));
+        if x < r.left() || x > r.right() || y < r.top() || y > r.bottom() {
+            return;
+        }
+        e.prevent_default();
+        button.click();
+    });
+}
+
 fn wire_composer(app: &Shared) {
     let Some((form, text, whoform)) = with(app, |a| (a.els.composer.clone(), a.els.text.clone(), a.els.doc.get_element_by_id("whoform"))) else { return };
+    wire_taps(app, &form);
     // typing pauses the video, so the comment's frame is the one on screen
     let a2 = app.clone();
     listen(&text, "focus", move |_: Event| {
@@ -1667,6 +1798,12 @@ fn wire_live(app: &Shared, base: &str) {
                 a.render_comments();
             }
         });
+    });
+    let a2 = app.clone();
+    listen(&es, "revision", move |e: MessageEvent| {
+        if let Some(r) = e.data().as_string().and_then(|d| d.parse::<u32>().ok()) {
+            with(&a2, |a| a.offer_revision(r));
+        }
     });
     // kept open for the page's lifetime
     std::mem::forget(es);

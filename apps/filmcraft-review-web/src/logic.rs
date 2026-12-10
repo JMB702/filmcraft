@@ -73,7 +73,7 @@ impl Timing {
         self.clamp(frame.saturating_add(delta))
     }
 
-    /// `frame` moved by `seconds` (the ±10 s buttons), kept in the file. A whole number of
+    /// `frame` moved by `seconds` (the skip buttons), kept in the file. A whole number of
     /// frames, so the jump lands on a frame like the one-frame steps do.
     pub fn jump(&self, frame: i64, seconds: f64) -> i64 {
         let n = timing::frame_at_seconds(self.rate, seconds.abs()).unwrap_or(0);
@@ -285,40 +285,31 @@ pub fn store_outbox(list: &[Queued]) -> String {
     serde_json::to_string(list).unwrap_or_else(|_| "[]".into())
 }
 
+/// Seconds the skip buttons and the J and L keys move (the buttons' labels are in `page.rs`).
+pub const SKIP: f64 = 5.0;
+
 /// Apply a live event to the comment list (kept in frame, then time order). Edits and deletes
 /// reach the page only from the device that owns the comment, so they are applied as they come.
 /// Returns whether anything changed.
 pub fn apply(comments: &mut Vec<Comment>, ev: &CommentEvent) -> bool {
     match ev.kind {
-        EventKind::Add => {
-            if comments.iter().any(|c| c.id == ev.comment) {
-                return false;
-            }
-            comments.push(Comment {
-                id: ev.comment.clone(),
-                author: ev.author.clone(),
-                text: ev.text.clone(),
-                frame: ev.frame,
-                at_unix: ev.at_unix,
-                edited: false,
-            });
-            sort(comments);
-            true
-        }
-        EventKind::Edit => match comments.iter_mut().find(|c| c.id == ev.comment) {
-            Some(c) if c.text != ev.text => {
-                c.text = ev.text.clone();
-                c.edited = true;
-                true
-            }
-            _ => false,
-        },
+        EventKind::Add => add_posted(comments, Comment::of(ev)),
         EventKind::Delete => {
             let n = comments.len();
             comments.retain(|c| c.id != ev.comment);
             comments.len() != n
         }
+        EventKind::Edit | EventKind::Done | EventKind::Reopen | EventKind::Move => {
+            let changed = comments.iter_mut().find(|c| c.id == ev.comment).is_some_and(|c| c.change(ev));
+            filmcraft_review::model::sort(comments);
+            changed
+        }
     }
+}
+
+/// The address of a rendition's file, for the cut the page is showing.
+pub fn file_url(name: &str, revision: u32) -> String {
+    format!("v/{name}.mp4?v={revision}")
 }
 
 /// Add the comment the server acknowledged (the live event may come first or after).
@@ -327,21 +318,13 @@ pub fn add_posted(comments: &mut Vec<Comment>, c: Comment) -> bool {
         return false;
     }
     comments.push(c);
-    sort(comments);
+    filmcraft_review::model::sort(comments);
     true
 }
 
-fn sort(comments: &mut [Comment]) {
-    comments.sort_by(|a, b| a.frame.cmp(&b.frame).then(a.at_unix.cmp(&b.at_unix)));
-}
-
-/// "No comments yet", "1 comment", "12 comments".
-pub fn count_label(n: usize) -> String {
-    match n {
-        0 => "No comments yet".into(),
-        1 => "1 comment".into(),
-        n => format!("{n} comments"),
-    }
+/// "No comments yet", "12 comments", "12 comments · 5 done".
+pub fn count_label(comments: &[Comment]) -> String {
+    text::count_label(comments.len(), comments.iter().filter(|c| c.done).count())
 }
 
 /// A reviewer's name as typed, cleaned like the server does (`None`: empty).
@@ -509,6 +492,7 @@ mod tests {
             height: 1080,
             renditions: vec![],
             comments: vec![],
+            revision: 0,
         }
     }
 
@@ -745,16 +729,25 @@ mod tests {
         assert!(!apply(&mut v, &ev(EventKind::Add, "a", "dup", 10, 3)));
         assert_eq!(v.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         // the post's own reply and the live event, in either order
-        assert!(!add_posted(&mut v, Comment { id: "a".into(), author: "A".into(), text: "early".into(), frame: 10, at_unix: 2, edited: false }));
+        assert!(!add_posted(&mut v, Comment { id: "a".into(), author: "A".into(), text: "early".into(), frame: 10, at_unix: 2, ..Default::default() }));
         assert!(apply(&mut v, &ev(EventKind::Edit, "a", "changed", 0, 4)));
         assert!(v[0].edited && v[0].text == "changed" && v[0].frame == 10);
         assert!(!apply(&mut v, &ev(EventKind::Edit, "zz", "x", 0, 5)));
+        // done and not done, and a resubmitted cut where the note sits later
+        assert!(apply(&mut v, &ev(EventKind::Done, "a", "", 0, 5)));
+        assert!(!apply(&mut v, &ev(EventKind::Done, "a", "", 0, 5)));
+        assert!(v[0].done && v[0].text == "changed");
+        assert_eq!(count_label(&v), "2 comments · 1 done");
+        assert!(apply(&mut v, &ev(EventKind::Reopen, "a", "", 0, 5)));
+        assert!(apply(&mut v, &ev(EventKind::Move, "a", "", 99, 5)));
+        assert_eq!(v.iter().map(|c| (c.id.as_str(), c.done)).collect::<Vec<_>>(), [("b", false), ("a", false)]);
         assert!(apply(&mut v, &ev(EventKind::Delete, "a", "", 0, 6)));
         assert!(!apply(&mut v, &ev(EventKind::Delete, "a", "", 0, 7)));
         assert_eq!(v.len(), 1);
-        assert_eq!(count_label(0), "No comments yet");
-        assert_eq!(count_label(1), "1 comment");
-        assert_eq!(count_label(7), "7 comments");
+        assert_eq!(count_label(&[]), "No comments yet");
+        assert_eq!(count_label(&v), "1 comment");
+        v[0].done = true;
+        assert_eq!(count_label(&v), "1 comment · all done");
     }
 
     #[test]

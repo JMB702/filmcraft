@@ -129,5 +129,10 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
 }
 
 pub fn name(app: &FilmcraftApp, color: HexColor) -> String {
-    app.session.project.custom_color_names.get(&color).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| color.hex())
+    let named = app.session.project.custom_color_names.get(&color).filter(|s| !s.is_empty()).cloned();
+    named.unwrap_or_else(|| match color {
+        filmcraft_engine::review::TODO => tl!("Not done").to_string(),
+        filmcraft_engine::review::DONE => tl!("Done").to_string(),
+        _ => color.hex(),
+    })
 }

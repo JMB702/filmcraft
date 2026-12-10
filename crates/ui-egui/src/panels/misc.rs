@@ -245,6 +245,17 @@ fn marker_owned_actions(app: &mut FilmcraftApp, ui: &mut egui::Ui, marker: &film
         p["color"] = serde_json::json!(color);
         p
     };
+    if super::markers_panel::can_mark(app, owner, marker) {
+        let done = filmcraft_engine::review::is_done(marker);
+        let text = if done { tl!("Mark Not Done") } else { tl!("Mark Done") };
+        let response = ui.button(text);
+        app.auto.add_response(&format!("{prefix}.markDone"), &response, text);
+        if response.clicked() {
+            super::markers_panel::mark(app, owner, &std::collections::BTreeSet::from([marker.id.0]), !done);
+            ui.close();
+        }
+        ui.separator();
+    }
     let label = crate::i18n::t("Label");
     let menu = ui.menu_button(label, |ui| {
         for color in filmcraft_project::Label::ALL {

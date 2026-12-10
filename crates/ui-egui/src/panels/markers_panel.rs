@@ -108,6 +108,15 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         if r.clicked() {
             bulk(app, owner, &state.selected, "markers.delete", None);
         }
+        if matches!(owner, Owner::Sequence(_)) && app.session.review.dir.is_some() {
+            for (id, label, done) in [("markers.markDone", tl!("Mark Done"), true), ("markers.markNotDone", tl!("Mark Not Done"), false)] {
+                let r = ui.add_enabled(!state.selected.is_empty(), egui::Button::new(label));
+                app.auto.add_response(id, &r, label);
+                if r.clicked() {
+                    mark(app, owner, &state.selected, done);
+                }
+            }
+        }
         ui.add_enabled_ui(!state.selected.is_empty(), |ui| {
             let menu = ui.menu_button(tl!("Color"), |ui| {
                 for preset in Label::ALL {
@@ -183,6 +192,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             ui.painter().text(rect.min + vec2(16.0, 12.0), egui::Align2::LEFT_CENTER, name, crate::theme::Tokens::ui(12.0), t.text);
             ui.painter().text(rect.min + vec2(16.0, 29.0), egui::Align2::LEFT_CENTER, line, crate::theme::Tokens::mono(11.0), t.hot_text);
             app.auto.add_response(&format!("markers.row.{}", m.id.0), &response, name);
+            if can_mark(app, owner, m) {
+                done_tick(app, ui, rect, owner, m);
+            }
             if response.clicked() {
                 let mods = ui.input(|i| i.modifiers);
                 if mods.shift
@@ -224,6 +236,49 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     });
     app.ui.markers_panel = state;
 }
+/// Whether a marker is a note that can be marked done: a comment marker on a sequence.
+pub(crate) fn can_mark(app: &FilmcraftApp, owner: Owner, m: &filmcraft_project::Marker) -> bool {
+    matches!(owner, Owner::Sequence(_)) && m.kind == filmcraft_project::MarkerKind::Comment && app.session.review.dir.is_some()
+}
+
+/// Mark notes done, or not done after all.
+pub(crate) fn mark(app: &mut FilmcraftApp, owner: Owner, ids: &std::collections::BTreeSet<u64>, done: bool) {
+    let Owner::Sequence(sequence) = owner else { return };
+    if let Err(e) = app.session.execute("review.markDone", json!({"sequence": sequence, "markers": ids, "done": done})) {
+        app.ui.status = e.to_string();
+    }
+}
+
+/// The tick at the right of a note's row: a red ring, or a green disc with a check once done.
+fn done_tick(app: &mut FilmcraftApp, ui: &egui::Ui, row: Rect, owner: Owner, m: &filmcraft_project::Marker) {
+    use filmcraft_engine::review::{DONE, TODO, is_done};
+    let done = is_done(m);
+    let rect = Rect::from_center_size(egui::pos2(row.right() - 18.0, row.top() + 21.0), vec2(28.0, 28.0)).intersect(row);
+    let response = ui.interact(rect, ui.scope_id().with(("marker.done", m.id.0)), Sense::click());
+    let label = if done { tl!("Mark Not Done") } else { tl!("Mark Done") };
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, done, tl!("Done")));
+    app.auto.add_response(&format!("markers.done.{}", m.id.0), &response, label);
+    let t = app.tokens;
+    let (p, at, r) = (ui.painter(), rect.center(), 8.0);
+    // the note's own row colour behind it, so a long line under it stays readable
+    p.circle_filled(at, r + 4.0, if response.hovered() { t.hover } else { t.panel_bg });
+    let rgb = |c: filmcraft_project::HexColor| Color32::from_rgb(c.0[0], c.0[1], c.0[2]);
+    if done {
+        p.circle_filled(at, r, rgb(DONE));
+        let check = [at + vec2(-3.8, 0.4), at + vec2(-1.0, 3.2), at + vec2(4.0, -3.0)];
+        p.add(egui::Shape::line(check.to_vec(), egui::Stroke::new(2.0, t.panel_bg)));
+    } else {
+        p.circle_stroke(at, r - 0.75, egui::Stroke::new(1.5, rgb(TODO)));
+    }
+    if response.has_focus() {
+        p.circle_stroke(at, r + 2.5, egui::Stroke::new(1.5, t.accent));
+    }
+    if response.clicked() {
+        mark(app, owner, &std::collections::BTreeSet::from([m.id.0]), !done);
+    }
+    response.on_hover_text(label);
+}
+
 /// Lines of comment a Markers panel row shows before it ends in an ellipsis.
 const ROW_COMMENT_LINES: usize = 3;
 /// The most comment characters any marker view lays out: a pasted essay stays cheap to draw.
