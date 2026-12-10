@@ -10,6 +10,8 @@
   --dim: #9a9ca3;
   --accent: #4f8cff;
   --mark: #36b3e8;
+  --todo: #ff5c5c; /* the colours FilmCraft's markers have: red is not done, green is done */
+  --done: #3ecf7a;
   --danger: #ff7a6b;
   --compose-h: 76px;
   color-scheme: dark;
@@ -90,11 +92,11 @@ button { font: inherit; color: inherit; }
 .head { position: absolute; top: 13px; width: 22px; height: 22px; margin-left: -11px; left: 0; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px #0008; pointer-events: none; transition: transform .1s; }
 .track.drag .head { transform: scale(1.35); }
 .ticks { position: absolute; inset: 0; pointer-events: none; }
-.tick { position: absolute; top: 5px; width: 3px; height: 12px; margin-left: -1.5px; border-radius: 2px; background: var(--mark); }
-.tick.mine { background: #f2c94c; }
+.tick { position: absolute; top: 5px; width: 3px; height: 12px; margin-left: -1.5px; border-radius: 2px; background: var(--todo); }
+.tick.done { background: var(--done); }
 
 /* The play row, thumb-sized: play in the middle and the largest, a frame step each side of it, the
-   ten-second jumps at the ends. 56 px targets with 12 px between them, so a jump is not hit when
+   five-second skips at the ends. 56 px targets with 12 px between them, so a jump is not hit when
    aiming for a frame step. */
 .tools {
   display: flex; justify-content: center; align-items: center; gap: 12px;
@@ -122,6 +124,30 @@ button { font: inherit; color: inherit; }
 .c-h { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .who { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .at { margin-left: auto; color: var(--mark); font: 600 14px/1 ui-monospace, "SF Mono", Menlo, monospace; text-decoration: none; padding: 15px 0 15px 12px; margin-top: -15px; margin-bottom: -15px; white-space: nowrap; }
+/* The done tick: a red ring, filled green with a check when the comment is dealt with. 44 px to
+   tap, drawn 22 px. */
+.ck {
+  flex: none; align-self: center; width: 44px; height: 44px; margin: -11px -9px -11px -11px; padding: 0;
+  display: grid; place-items: center; border: 0; background: none; cursor: pointer; touch-action: manipulation;
+}
+.ck::before { content: ""; width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--todo); }
+.c.done .ck::before {
+  border-color: var(--done); background: var(--done);
+}
+.c.done .ck::after {
+  content: ""; grid-area: 1 / 1; width: 6px; height: 11px; margin-top: -3px;
+  border: solid var(--bg); border-width: 0 2.5px 2.5px 0; transform: rotate(45deg);
+}
+.ck::before, .ck::after { grid-area: 1 / 1; }
+.ck:focus-visible { outline: 2px solid var(--accent); outline-offset: -6px; border-radius: 50%; }
+.c.done .who, .c.done .txt { color: var(--dim); }
+.st { color: var(--done); font-weight: 600; }
+/* The link was resubmitted while this page was open. */
+.newcut {
+  position: fixed; z-index: 40; left: 50%; top: calc(8px + env(safe-area-inset-top)); transform: translateX(-50%);
+  min-height: 44px; padding: 0 18px; border: 0; border-radius: 22px; background: var(--accent); color: #fff;
+  font-weight: 600; white-space: nowrap; box-shadow: 0 4px 18px #000a; cursor: pointer;
+}
 .txt { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .c-a { display: flex; gap: 8px; margin-top: 6px; }
 .c-a button { min-height: 44px; padding: 0 12px; border: 0; background: none; color: var(--dim); font-size: 14px; }
@@ -240,6 +266,7 @@ html.wasm.typing .scrub { padding-top: 4px; padding-bottom: 2px; }
 html.wasm.typing .scrub .tc { color: var(--dim); }
 html.wasm.typing.compose .feed { order: -1; }
 html.wasm.typing .composer { padding-bottom: 8px; }
+html.wasm.typing :is(.composer, .c) button { touch-action: none; } /* a press, never a scroll */
 
 /* ?debug on the link: the viewport numbers, for diagnosing a phone. */
 .diag {

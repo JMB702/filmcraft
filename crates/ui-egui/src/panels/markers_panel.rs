@@ -2,17 +2,17 @@
 use super::labels;
 use super::marker_properties::Owner;
 use crate::FilmcraftApp;
-use craft::behavior::{DisplayOrder, ItemSource, Selection, SelectionChange};
+use craft::behavior::{DisplayOrder, IconId, ItemSource, Selection, SelectionChange};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Segmented, Swatch};
 use craft::ui::contract::overlay::Anchor;
 use craft::ui::contract::{Bind, CollectionEvent, Entry, LeadSource, Props as _, Show as _, ShowCollection as _, ShowContainer as _, Trigger};
 use craft::ui::display::{Shade, Text};
-use craft::ui::list::{List, ListRow, StripeLook};
+use craft::ui::list::{List, ListRow, RowEvent, StripeLook, TrailingFace, TrailingPart};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::notices::{Notice, NoticeLayout};
-use craft::ui::primitives::StrokeWidth;
+use craft::ui::primitives::{IconSpec, StrokeWidth};
 use craft::ui::style::DataColor;
 use craft::ui::style::TypeRole;
 use craft::ui::text::TextField;
@@ -173,6 +173,13 @@ fn panel_body(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         if delete.clicks > 0 {
             bulk(app, owner, &selected, "markers.delete", None);
         }
+        if matches!(owner, Owner::Sequence(_)) && app.session.review.dir.is_some() {
+            for (id, label, done) in [("markers.markDone", tl!("Mark Done"), true), ("markers.markNotDone", tl!("Mark Not Done"), false)] {
+                if Button::new(label).enabled(!selected.is_empty()).automation_key(id).show(ui).clicks > 0 {
+                    mark(app, owner, &selected, done);
+                }
+            }
+        }
         let color = Button::new(tl!("Color")).tooltip(tl!("Color selected markers")).enabled(!selected.is_empty()).automation_key("markers.bulkColor").show(ui);
         Menu::new(tl!("Color selected markers")).opened_by(&color.response, Trigger::Click).show(ui, |ui, _| {
             for (key, name) in &bulk_colors {
@@ -195,6 +202,7 @@ fn panel_body(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     }
     let source = Rows { shown: &shown };
     let label_prefs = &app.session.prefs.labels;
+    let markable: std::collections::BTreeSet<u64> = shown.iter().filter(|m| can_mark(app, owner, m)).map(|m| m.id.0).collect();
     let out =
         List::<u64>::new(tl!("Markers")).selection(Bind::bound(&mut state.selection)).automation_key("markers.list").show_items(ui, &source, &mut |_, icx| {
             let m = shown[icx.at];
@@ -220,6 +228,7 @@ fn panel_body(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
                 .detail_tabular()
                 .automation_key(format!("markers.row.{}", m.id.0));
             let row = row.tooltip(marker_tooltip(m));
+            let row = if markable.contains(&m.id.0) { done_tick(row, m) } else { row };
             let comment = m.comment.trim();
             if comment.is_empty() {
                 return row;
@@ -256,6 +265,11 @@ fn panel_body(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
                     super::marker_properties::open_owned(app, &ctx, m, owner);
                 }
             }
+            CollectionEvent::Item(key, RowEvent::Trailing { part: DONE_TICK, .. }) => {
+                if let Some(m) = shown.iter().find(|m| m.id.0 == key) {
+                    mark(app, owner, &std::collections::BTreeSet::from([key]), !filmcraft_engine::review::is_done(m));
+                }
+            }
             CollectionEvent::ContextMenu(request) => state.menu = Some((request.key, request.at)),
             _ => {}
         }
@@ -279,6 +293,32 @@ fn panel_body(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         }
     }
     app.ui.markers_panel = state;
+}
+
+/// Whether a marker is a note that can be marked done: a comment marker on a sequence.
+pub(crate) fn can_mark(app: &FilmcraftApp, owner: Owner, m: &Marker) -> bool {
+    matches!(owner, Owner::Sequence(_)) && m.kind == filmcraft_project::MarkerKind::Comment && app.session.review.dir.is_some()
+}
+
+/// Mark notes done, or not done after all.
+fn mark(app: &mut FilmcraftApp, owner: Owner, ids: &std::collections::BTreeSet<u64>, done: bool) {
+    let Owner::Sequence(sequence) = owner else { return };
+    if let Err(e) = app.session.execute("review.markDone", json!({"sequence": sequence, "markers": ids, "done": done})) {
+        app.ui.status = e.to_string();
+    }
+}
+
+/// The trailing part of a note's row that ticks it off.
+const DONE_TICK: TrailingPart = TrailingPart::new(0);
+
+/// The tick at the end of a note's row: a red ring, or a green ring with a check once done.
+fn done_tick<'a>(row: ListRow<'a>, m: &Marker) -> ListRow<'a> {
+    use filmcraft_engine::review::{DONE, TODO, is_done};
+    let done = is_done(m);
+    let (icon, color, name) = if done { ("success", DONE, tl!("Mark Not Done")) } else { ("circle", TODO, tl!("Mark Done")) };
+    let [r, g, b] = color.0;
+    let icon = IconSpec::svg(IconId::new(icon)).data_color(DataColor::new(Color32::from_rgb(r, g, b)));
+    row.trailing_part(DONE_TICK, TrailingFace::Icon(icon), name).trailing_key(format!("markers.done.{}", m.id.0))
 }
 
 fn bulk(app: &mut FilmcraftApp, owner: Owner, ids: &std::collections::BTreeSet<u64>, command: &str, color: Option<&str>) {

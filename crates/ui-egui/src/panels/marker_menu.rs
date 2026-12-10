@@ -58,6 +58,15 @@ pub fn owned_nodes(app: &FilmcraftApp, marker: &filmcraft_project::Marker, owner
         nodes.push(Node::Heading(markers_panel::clip_text(comment, 80, 1)));
     }
     nodes.push(Node::Separator);
+    if let Owner::Sequence(sequence) = owner
+        && markers_panel::can_mark(app, owner, marker)
+    {
+        let done = filmcraft_engine::review::is_done(marker);
+        let mark = CommandRef::with_params("review.markDone", json!({"sequence": sequence, "markers": [marker.id.0], "done": !done}));
+        let text = if done { tl!("Mark Not Done") } else { tl!("Mark Done") };
+        nodes.push(Node::from(Item::new(mark, text.to_string()).key(format!("{prefix}.markDone"))));
+        nodes.push(Node::Separator);
+    }
     nodes.extend([
         Node::submenu(tl!("Label").to_string(), children).keyed(format!("{prefix}.label")),
         Node::from(Item::new(CommandRef::with_params("markers.properties", params()), tl!("Edit Marker…").to_string()).key(format!("{prefix}.properties"))),

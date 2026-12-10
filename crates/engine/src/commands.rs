@@ -3428,12 +3428,36 @@ fn build() -> Vec<CommandSpec> {
         // ================= Review links =================
         cmd!(
             "review.share",
-            "Share for Review…",
+            "Submit for Review…",
             ["File"],
             None,
             r#"{"sequence":id?,"range":"entire|inOut"?,"expiresDays":u32?} (renders the sequence for phones, starts the review server, returns and copies the link)"#,
             can_share_for_review,
             crate::review::share
+        ),
+        cmd!(
+            "review.resubmit",
+            "Resubmit for Review…",
+            ["File"],
+            None,
+            r#"{"sequence":id?|"share":str?,"range":"entire|inOut"?,"expiresDays":u32?} (renders an updated version onto the review link it already has; its comments, done or not, stay)"#,
+            can_share_for_review,
+            crate::review::resubmit
+        ),
+        query!(
+            "review.notes",
+            "List Review Notes",
+            r#"{"sequence":id?|"share":str?|"project":bool?,"status":"all|open|done"?} (the comments on a sequence's review links and its hand-placed comment markers, and which are done)"#,
+            crate::review::notes
+        ),
+        cmd!(
+            "review.markDone",
+            "Mark Review Notes Done",
+            [],
+            None,
+            r#"{"note":str|"notes":[str]|"marker":id|"markers":[id],"sequence":id?,"done":bool=true,"by":str?} (shows on the review page; the markers turn green, or red with done:false)"#,
+            always,
+            crate::review::mark_done
         ),
         query!("review.list", "List Review Links", r#"{"all":bool=false}"#, crate::review::list),
         cmd!("review.revoke", "Revoke Review Link", [], None, r#"{"share":str}"#, always, crate::review::revoke),
@@ -3478,7 +3502,8 @@ fn build() -> Vec<CommandSpec> {
                 let t = sequence_time_p(s, p, "", "markers.add")?.unwrap_or(ph);
                 let name = str_p(p, "name").unwrap_or("").to_string();
                 let comment = str_p(p, "comment").unwrap_or("").to_string();
-                let (color, custom_color) = marker_color_p(p, "markers.add")?.unwrap_or((Label::Green, None));
+                // a marker put on the sequence by hand is a note that is not done yet
+                let (color, custom_color) = marker_color_p(p, "markers.add")?.unwrap_or((Label::Rose, Some(crate::review::TODO)));
                 let author = marker_author_p(p, "markers.add")?.unwrap_or_default();
                 let dur = match p.get("durationFrames").filter(|v| !v.is_null()) {
                     None => Tick::ZERO,

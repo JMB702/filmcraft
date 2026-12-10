@@ -56,11 +56,7 @@ pub fn render(p: &PageInput) -> String {
     };
     let title = html_escape(&s.title);
     let n = p.comments.len();
-    let count = match n {
-        0 => "No comments yet".to_string(),
-        1 => "1 comment".to_string(),
-        n => format!("{n} comments"),
-    };
+    let count = crate::text::count_label(n, p.comments.iter().filter(|c| c.done).count());
     let css_v = version_tag(CSS.as_bytes());
     let mut h = String::with_capacity(8192 + n * 256);
     h.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
@@ -86,9 +82,10 @@ pub fn render(p: &PageInput) -> String {
             // everywhere else the two wrappers are `display: contents`
             h.push_str("<div class=\"deck\" id=\"deck\">\n<div class=\"stage\" id=\"stage\">\n");
             h.push_str(&format!(
-                "<video id=\"video\" playsinline webkit-playsinline controls preload=\"metadata\" width=\"{}\" height=\"{}\" src=\"v/{first}.mp4#t=0.001\"></video>\n",
+                "<video id=\"video\" playsinline webkit-playsinline controls preload=\"metadata\" width=\"{}\" height=\"{}\" src=\"v/{first}.mp4?v={}#t=0.001\"></video>\n",
                 s.width.max(1),
-                s.height.max(1)
+                s.height.max(1),
+                s.revision
             ));
             h.push_str("</div>\n");
             // the scripted page's own transport, under the picture (the browser's controls cover it)
@@ -98,11 +95,11 @@ pub fn render(p: &PageInput) -> String {
             h.push_str("<button id=\"fs\" class=\"ic fs\" type=\"button\" aria-label=\"Full screen\"></button></div>\n");
             // the play row: thumb-sized, play in the middle
             h.push_str("<div class=\"tools js\" id=\"tools\" hidden>\n");
-            h.push_str("<button id=\"back10\" class=\"step\" type=\"button\" aria-label=\"Back 10 seconds\"><span aria-hidden=\"true\">«</span> 10s</button>\n");
+            h.push_str("<button id=\"skipback\" class=\"step\" type=\"button\" aria-label=\"Back 5 seconds\"><span aria-hidden=\"true\">«</span> 5s</button>\n");
             h.push_str("<button id=\"back\" class=\"step\" type=\"button\" aria-label=\"Back one frame\"><span aria-hidden=\"true\">‹</span> 1f</button>\n");
             h.push_str("<button id=\"play\" class=\"ic pp\" type=\"button\" aria-label=\"Play\"></button>\n");
             h.push_str("<button id=\"fwd\" class=\"step\" type=\"button\" aria-label=\"Forward one frame\">1f <span aria-hidden=\"true\">›</span></button>\n");
-            h.push_str("<button id=\"fwd10\" class=\"step\" type=\"button\" aria-label=\"Forward 10 seconds\">10s <span aria-hidden=\"true\">»</span></button>\n</div>\n</div>\n");
+            h.push_str("<button id=\"skipfwd\" class=\"step\" type=\"button\" aria-label=\"Forward 5 seconds\">5s <span aria-hidden=\"true\">»</span></button>\n</div>\n</div>\n");
         }
         None => h.push_str("<div class=\"wait\" role=\"status\"><div class=\"spinner\" aria-hidden=\"true\"></div><p>Rendering the video…</p><p class=\"sub\">This page refreshes by itself.</p></div>\n"),
     }
@@ -110,11 +107,13 @@ pub fn render(p: &PageInput) -> String {
     for c in p.comments {
         let id = html_escape(&c.id);
         h.push_str(&format!(
-            "<li class=\"c\" id=\"c-{id}\" data-frame=\"{}\"><div class=\"c-h\"><span class=\"who\">{}</span><a class=\"at\" href=\"#c-{id}\">{}</a></div><p class=\"txt\">{}</p></li>\n",
+            "<li class=\"{}\" id=\"c-{id}\" data-frame=\"{}\"><div class=\"c-h\"><span class=\"who\">{}</span><a class=\"at\" href=\"#c-{id}\">{}</a></div><p class=\"txt\">{}</p>{}</li>\n",
+            if c.done { "c done" } else { "c" },
             c.frame,
             html_escape(&c.author),
             html_escape(&tc(c.frame)),
-            html_escape(&c.text)
+            html_escape(&c.text),
+            if c.done { format!("<p class=\"sub st\">{}</p>", html_escape(&crate::text::done_label(&c.done_by))) } else { String::new() }
         ));
     }
     h.push_str("</ol>\n");
@@ -169,6 +168,8 @@ mod tests {
             created_unix: 0,
             expires_unix: None,
             revoked: false,
+            revision: 0,
+            submitted_unix: None,
         }
     }
 
@@ -181,7 +182,9 @@ mod tests {
             text: "</p><script>x</script>".into(),
             frame: 30,
             at_unix: 0,
-            edited: false,
+            done: true,
+            done_by: "<i>Claude".into(),
+            ..Default::default()
         }];
         let ready = vec!["small".to_string()];
         let html = render(&PageInput {
@@ -193,10 +196,11 @@ mod tests {
         assert!(!html.contains("<script>x"));
         assert!(!html.contains("<img"));
         assert!(!html.contains("<b>Cut"));
+        assert!(!html.contains("<i>Claude") && html.contains("Done · &lt;i&gt;Claude"));
         assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
         assert!(html.contains("01:00:01:05"));
         assert!(html.contains("playsinline"));
-        assert!(html.contains("src=\"v/small.mp4#t=0.001\""));
+        assert!(html.contains("src=\"v/small.mp4?v=0#t=0.001\""));
         // one script: the bootstrap line, which the page's CSP allows by its hash
         // the module's URL carries its own version, so a cached older module is never paired
         // with this page

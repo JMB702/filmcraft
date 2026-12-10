@@ -46,9 +46,11 @@ fn start() -> Running {
         created_unix: now_unix(),
         expires_unix: Some(now_unix() + 3600),
         revoked: false,
+        revision: 0,
+        submitted_unix: None,
     };
     dir.save_share(&share).unwrap();
-    std::fs::write(dir.media_path(&share.id, "small").unwrap(), MEDIA).unwrap();
+    std::fs::write(dir.media_path(&share.id, "small", 0).unwrap(), MEDIA).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let state = State::new(dir.clone());
@@ -141,7 +143,7 @@ fn only_a_live_token_opens_a_share() {
 #[test]
 fn video_is_served_in_ranges() {
     let r = start();
-    let v = format!("/r/{}/v/small.mp4", r.share.token);
+    let v = format!("/r/{}/v/small.mp4?v=0", r.share.token);
     let full = req(r.addr, "GET", &v, &[], b"");
     assert_eq!((full.status, full.body.as_slice()), (200, MEDIA));
     assert_eq!(full.header("accept-ranges").as_deref(), Some("bytes"));
@@ -280,6 +282,50 @@ fn only_the_writing_device_edits_or_deletes() {
     // a typed timecode outside the video is refused
     let bad = req(r.addr, "POST", &base, &[("Content-Type", "application/x-www-form-urlencoded")], b"name=Bo&tc=02%3A00%3A00%3A00&text=x");
     assert_eq!(bad.status, 400);
+}
+
+#[test]
+fn anyone_with_the_link_marks_a_comment_done_and_back() {
+    let r = start();
+    let base = format!("/r/{}/comments", r.share.token);
+    let id = post_json(r.addr, &base, json!({"name": "A", "text": "first", "frame": 3, "device": DEVICE})).json()["id"].as_str().unwrap().to_string();
+    let one = format!("{base}/{id}");
+    assert_eq!(post_json(r.addr, &one, json!({"action": "done", "name": "Bo", "device": OTHER})).status, 200);
+    let c = req(r.addr, "GET", &base, &[], b"").json();
+    assert_eq!((c[0]["done"].as_bool(), c[0]["doneBy"].as_str(), c[0]["text"].as_str()), (Some(true), Some("Bo"), Some("first")));
+    // a second tap writes nothing more
+    assert_eq!(post_json(r.addr, &one, json!({"action": "done"})).status, 200);
+    assert_eq!(r.dir.read_events(&r.share.id).unwrap().len(), 2);
+    assert_eq!(post_json(r.addr, &one, json!({"action": "reopen"})).status, 200);
+    assert_eq!(req(r.addr, "GET", &base, &[], b"").json()[0]["done"], false);
+    assert_eq!(post_json(r.addr, &format!("{base}/0000000000000000"), json!({"action": "done"})).status, 404);
+    // ticking off a page of notes is not held up by the limit on posting them
+    for _ in 0..10 {
+        assert_eq!(post_json(r.addr, &one, json!({"action": "done"})).status, 200);
+        assert_eq!(post_json(r.addr, &one, json!({"action": "reopen"})).status, 200);
+    }
+}
+
+#[test]
+fn a_resubmitted_link_serves_the_new_cut_with_the_old_comments() {
+    let r = start();
+    let base = format!("/r/{}/", r.share.token);
+    post_json(r.addr, &format!("{base}comments"), json!({"name": "A", "text": "keep me", "frame": 3, "device": DEVICE}));
+    let mut s = r.share.clone();
+    s.revision = 1;
+    s.duration_frames = 100;
+    std::fs::write(r.dir.media_path(&s.id, "small", 1).unwrap(), b"the new cut").unwrap();
+    r.dir.save_share(&s).unwrap();
+    let info = req(r.addr, "GET", &format!("{base}info"), &[], b"").json();
+    assert_eq!((info["revision"].as_i64(), info["durationFrames"].as_i64(), info["comments"][0]["text"].as_str()), (Some(1), Some(100), Some("keep me")));
+    assert!(req(r.addr, "GET", &base, &[], b"").text().contains("v/small.mp4?v=1"));
+    let new = req(r.addr, "GET", &format!("{base}v/small.mp4?v=1"), &[], b"");
+    assert_eq!((new.status, new.body.as_slice()), (200, &b"the new cut"[..]));
+    // a page still playing the old cut never gets the new one's bytes, and nothing caches an
+    // address that can change
+    assert_eq!(req(r.addr, "GET", &format!("{base}v/small.mp4?v=0"), &[], b"").status, 404);
+    let bare = req(r.addr, "GET", &format!("{base}v/small.mp4"), &[], b"");
+    assert!(bare.status == 200 && !bare.header("cache-control").unwrap().contains("immutable"));
 }
 
 #[test]

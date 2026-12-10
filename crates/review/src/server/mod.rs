@@ -43,6 +43,9 @@ const MAX_EVENTS: usize = 20_000;
 /// Comment posts: a burst of this many per address, then one per [`REFILL`].
 const BURST: f64 = 6.0;
 const REFILL: Duration = Duration::from_secs(5);
+/// Marking comments done: ticking off a page of notes is quick taps, so a larger burst.
+const MARK_BURST: f64 = 40.0;
+const MARK_REFILL: Duration = Duration::from_secs(1);
 /// Time to send one request's head and body.
 const REQUEST_TIME: Duration = Duration::from_secs(10);
 /// Idle keep-alive connections are closed after this.
@@ -66,23 +69,30 @@ impl Default for Options {
 }
 
 struct Limiter {
+    burst: f64,
+    refill: Duration,
     buckets: HashMap<IpAddr, (f64, Instant)>,
 }
 
 impl Limiter {
+    fn new(burst: f64, refill: Duration) -> Self {
+        Self { burst, refill, buckets: HashMap::new() }
+    }
+
     fn take(&mut self, ip: IpAddr, now: Instant) -> Result<(), u64> {
         if self.buckets.len() > 10_000 {
-            self.buckets.retain(|_, (_, t)| now.duration_since(*t) < REFILL * 20);
+            let keep = self.refill.mul_f64(self.burst);
+            self.buckets.retain(|_, (_, t)| now.duration_since(*t) < keep);
         }
-        let (tokens, last) = self.buckets.entry(ip).or_insert((BURST, now));
-        let refill = now.duration_since(*last).as_secs_f64() / REFILL.as_secs_f64();
-        *tokens = (*tokens + refill).min(BURST);
+        let (tokens, last) = self.buckets.entry(ip).or_insert((self.burst, now));
+        let refill = now.duration_since(*last).as_secs_f64() / self.refill.as_secs_f64();
+        *tokens = (*tokens + refill).min(self.burst);
         *last = now;
         if *tokens >= 1.0 {
             *tokens -= 1.0;
             Ok(())
         } else {
-            Err(((1.0 - *tokens) * REFILL.as_secs_f64()).ceil() as u64)
+            Err(((1.0 - *tokens) * self.refill.as_secs_f64()).ceil() as u64)
         }
     }
 }
@@ -96,6 +106,7 @@ pub struct State {
     generation: Mutex<u64>,
     changed: Condvar,
     limiter: Mutex<Limiter>,
+    marks: Mutex<Limiter>,
     conns: AtomicUsize,
     sse: AtomicUsize,
     per_ip: Mutex<HashMap<IpAddr, (usize, usize)>>,
@@ -115,7 +126,8 @@ impl State {
             write: Mutex::new(()),
             generation: Mutex::new(0),
             changed: Condvar::new(),
-            limiter: Mutex::new(Limiter { buckets: HashMap::new() }),
+            limiter: Mutex::new(Limiter::new(BURST, REFILL)),
+            marks: Mutex::new(Limiter::new(MARK_BURST, MARK_REFILL)),
             conns: AtomicUsize::new(0),
             sse: AtomicUsize::new(0),
             per_ip: Mutex::new(HashMap::new()),
@@ -402,7 +414,8 @@ fn asset(w: &mut TcpStream, req: &Request, name: &str) -> io::Result<bool> {
 
 /// Renditions whose final file exists, smallest first.
 fn ready(state: &State, share: &ShareRecord) -> Vec<crate::model::Rendition> {
-    let mut v: Vec<_> = share.renditions.iter().filter(|r| state.dir.media_path(&share.id, &r.name).is_some_and(|p| p.is_file())).cloned().collect();
+    let mut v: Vec<_> =
+        share.renditions.iter().filter(|r| state.dir.media_path(&share.id, &r.name, share.revision).is_some_and(|p| p.is_file())).cloned().collect();
     v.sort_by_key(|r| u64::from(r.width) * u64::from(r.height));
     v
 }
@@ -420,6 +433,7 @@ fn info(state: &State, share: &ShareRecord) -> ShareInfo {
         height: share.height,
         renditions: ready(state, share),
         comments: fold(&state.dir.read_events(&share.id).unwrap_or_default()),
+        revision: share.revision,
     }
 }
 
@@ -476,10 +490,10 @@ fn parse_post(req: &Request) -> Option<Posted> {
     }
 }
 
-fn rate_limited(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &State) -> io::Result<Option<bool>> {
+fn rate_limited(w: &mut TcpStream, req: &Request, peer: SocketAddr, limiter: &Mutex<Limiter>) -> io::Result<Option<bool>> {
     let ip = client_ip(peer.ip(), req);
-    if let Err(secs) = lock(&state.limiter).take(ip, Instant::now()) {
-        return error_reply(w, 429, "Too many comments at once. Try again in a few seconds.", &[("Retry-After", secs.to_string())]).map(Some);
+    if let Err(secs) = lock(limiter).take(ip, Instant::now()) {
+        return error_reply(w, 429, "Too many changes at once. Try again in a few seconds.", &[("Retry-After", secs.to_string())]).map(Some);
     }
     Ok(None)
 }
@@ -517,7 +531,7 @@ fn post_comment(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &Stat
     };
     let ev = CommentEvent { id: event_id, kind: EventKind::Add, comment: comment_id, author: name, text: body, frame, device, at_unix: now_unix() };
     // only writes count against the limit (a refused post costs nothing to disk)
-    if let Some(k) = rate_limited(w, req, peer, state)? {
+    if let Some(k) = rate_limited(w, req, peer, &state.limiter)? {
         return Ok(k);
     }
     {
@@ -552,8 +566,7 @@ fn post_comment(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &Stat
         http::respond(w, 303, "text/plain; charset=utf-8", &[("Location", to), ("Cache-Control", "no-store".into())], b"", false, false)?;
         return Ok(true);
     }
-    let c = Comment { id: ev.comment, author: ev.author, text: ev.text, frame: ev.frame, at_unix: ev.at_unix, edited: false };
-    json_reply(w, 201, &serde_json::to_value(c).map_err(io::Error::other)?, false)
+    json_reply(w, 201, &serde_json::to_value(Comment::of(&ev)).map_err(io::Error::other)?, false)
 }
 
 /// The device hash that wrote a standing comment.
@@ -577,13 +590,14 @@ fn change_comment(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &St
         Ok(v) => v,
         Err(_) => return error_reply(w, 400, "Bad request.", &[]),
     };
-    let Some(device) = v.get("device").and_then(Value::as_str).and_then(token::device_hash) else {
-        return error_reply(w, 403, "Only the device that wrote a comment can change it.", &[]);
-    };
     let kind = match v.get("action").and_then(Value::as_str) {
         Some("edit") => EventKind::Edit,
         Some("delete") => EventKind::Delete,
+        Some("done" | "reopen") => return mark_comment(w, req, peer, state, share, &v, id),
         _ => return error_reply(w, 400, "Unknown action.", &[]),
+    };
+    let Some(device) = v.get("device").and_then(Value::as_str).and_then(token::device_hash) else {
+        return error_reply(w, 403, "Only the device that wrote a comment can change it.", &[]);
     };
     let new_text = if kind == EventKind::Edit {
         match v.get("text").and_then(Value::as_str).and_then(|t| text::clean(t, MAX_COMMENT, false)) {
@@ -604,7 +618,7 @@ fn change_comment(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &St
             }
             Some(_) => {}
         }
-        if let Some(k) = rate_limited(w, req, peer, state)? {
+        if let Some(k) = rate_limited(w, req, peer, &state.limiter)? {
             return Ok(k);
         }
         if log.len() >= MAX_EVENTS {
@@ -621,13 +635,45 @@ fn change_comment(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &St
     json_reply(w, 200, &json!({ "ok": true }), false)
 }
 
+/// Mark a comment done, or not done after all. Anyone with the link may: it is the reviewer's own
+/// tick as much as the editor's. Already so: nothing is written.
+fn mark_comment(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &State, share: &ShareRecord, v: &Value, id: &str) -> io::Result<bool> {
+    let done = v.get("action").and_then(Value::as_str) == Some("done");
+    let name = v.get("name").and_then(Value::as_str).and_then(|n| text::clean(n, MAX_NAME, true)).unwrap_or_default();
+    let device = v.get("device").and_then(Value::as_str).and_then(token::device_hash).unwrap_or_default();
+    let Ok(event_id) = token::new_id() else { return error_reply(w, 500, "The server could not make an id.", &[]) };
+    {
+        let _g = lock(&state.write);
+        let log = state.dir.read_events(&share.id).unwrap_or_default();
+        let Some(c) = fold(&log).into_iter().find(|c| c.id == id) else { return not_found(w, req) };
+        if c.done == done {
+            return json_reply(w, 200, &json!({ "ok": true }), false);
+        }
+        if let Some(k) = rate_limited(w, req, peer, &state.marks)? {
+            return Ok(k);
+        }
+        if log.len() >= MAX_EVENTS {
+            return error_reply(w, 507, "This review has reached its comment limit.", &[]);
+        }
+        let kind = if done { EventKind::Done } else { EventKind::Reopen };
+        let ev = CommentEvent { id: event_id, kind, comment: id.to_string(), author: name, text: String::new(), frame: 0, device, at_unix: now_unix() };
+        if let Err(e) = state.dir.append_event(&share.id, &ev) {
+            return error_reply(w, 500, &format!("The change could not be saved: {e}"), &[]);
+        }
+        let _ = state.dir.bump_notify();
+    }
+    state.notify();
+    json_reply(w, 200, &json!({ "ok": true }), false)
+}
+
 fn sse_write(w: &mut TcpStream, event: &str, data: &Value) -> io::Result<()> {
     let s = serde_json::to_string(data).map_err(io::Error::other)?;
     w.write_all(format!("event: {event}\ndata: {s}\n\n").as_bytes())?;
     w.flush()
 }
 
-/// Live comments: a snapshot, then each new event (without its device hash) as it is written.
+/// Live comments: a snapshot and the cut's revision, then each new event (without its device hash)
+/// as it is written, and the revision again when the link is resubmitted.
 fn events(w: &mut TcpStream, peer: SocketAddr, state: &State, share: &ShareRecord) -> io::Result<bool> {
     let ip = peer.ip();
     {
@@ -662,6 +708,8 @@ fn stream_events(w: &mut TcpStream, state: &State, share: &ShareRecord) -> io::R
     let log = state.dir.read_events(&share.id).unwrap_or_default();
     let mut sent = log.len();
     sse_write(w, "snapshot", &serde_json::to_value(fold(&log)).map_err(io::Error::other)?)?;
+    let mut revision = state.share(&share.token).map_or(share.revision, |s| s.revision);
+    sse_write(w, "revision", &json!(revision))?;
     let mut last_ping = Instant::now();
     loop {
         {
@@ -676,8 +724,10 @@ fn stream_events(w: &mut TcpStream, state: &State, share: &ShareRecord) -> io::R
             return Ok(());
         }
         // a revoked or expired link stops streaming too
-        if state.share(&share.token).is_none() {
-            return Ok(());
+        let Some(now) = state.share(&share.token) else { return Ok(()) };
+        if now.revision != revision {
+            revision = now.revision;
+            sse_write(w, "revision", &json!(revision))?;
         }
         let log = state.dir.read_events(&share.id).unwrap_or_default();
         if log.len() > sent {
@@ -702,10 +752,16 @@ fn video(w: &mut TcpStream, req: &Request, state: &State, share: &ShareRecord, f
     if !share.renditions.iter().any(|r| r.name == name) {
         return not_found(w, req);
     }
-    let Some(path) = state.dir.media_path(&share.id, name) else { return not_found(w, req) };
-    // a rendered file never changes (a new version is a new link), so the browser may keep what
-    // it has and ask only for the bytes it lacks
-    send_file(w, req, &path, "video/mp4", "private, max-age=86400, immutable", head)
+    let Some(path) = state.dir.media_path(&share.id, name, share.revision) else { return not_found(w, req) };
+    // the page asks for a revision. That file never changes, so the browser may keep what it has
+    // and ask only for the bytes it lacks; one that was replaced since is gone, rather than
+    // another cut's bytes in the middle of it
+    let cache = match req.query.strip_prefix("v=") {
+        Some(v) if v == share.revision.to_string() => "private, max-age=86400, immutable",
+        Some(_) => return not_found(w, req),
+        None => "private, no-cache",
+    };
+    send_file(w, req, &path, "video/mp4", cache, head)
 }
 
 /// Serve a file with byte ranges, so a player on a bad connection asks again for only the part it

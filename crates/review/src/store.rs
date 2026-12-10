@@ -5,9 +5,11 @@
 //! - `server.json`: the running server's pid and port (written by the server).
 //! - `notify`: rewritten by the server after every comment event; the app watches it.
 //! - `shares/<id>/share.json`: the [`ShareRecord`] (written by the app).
-//! - `shares/<id>/media/<rendition>.mp4`: the renders (`.partial.mp4` while encoding).
+//! - `shares/<id>/media/<rendition>.mp4`: the renders (`.partial.mp4` while encoding; `.r<n>.mp4`
+//!   for the n-th resubmission).
 //! - `shares/<id>/events.jsonl`: the append-only comment log (written by the server, synced to disk
-//!   before a comment is acknowledged).
+//!   before a comment is acknowledged; the app appends what it does to a comment, like marking it
+//!   done). Each event is one write of one line, so the two writers never mix.
 //! - `shares/<id>/applied.json`: the ids of the events the app has applied (written by the app).
 
 use std::collections::BTreeSet;
@@ -185,12 +187,13 @@ impl ReviewDir {
         is_hex(id, ID_HEX).then(|| self.root.join("shares").join(id))
     }
 
-    /// A rendition's final file.
-    pub fn media_path(&self, id: &str, rendition: &str) -> Option<PathBuf> {
+    /// A rendition's final file, for a revision of the share ([`ShareRecord::revision`]).
+    pub fn media_path(&self, id: &str, rendition: &str, revision: u32) -> Option<PathBuf> {
         if !crate::model::RENDITIONS.contains(&rendition) {
             return None;
         }
-        Some(self.share_dir(id)?.join("media").join(format!("{rendition}.mp4")))
+        let name = if revision == 0 { format!("{rendition}.mp4") } else { format!("{rendition}.r{revision}.mp4") };
+        Some(self.share_dir(id)?.join("media").join(name))
     }
 
     /// Where a rendition is encoded before it is renamed to [`ReviewDir::media_path`].
@@ -294,6 +297,8 @@ mod tests {
             created_unix: 1,
             expires_unix: None,
             revoked: false,
+            revision: 0,
+            submitted_unix: None,
         }
     }
 
@@ -311,8 +316,8 @@ mod tests {
         assert_eq!(d.load_share(&s.id).unwrap(), s);
         assert_eq!(d.shares(), vec![s.clone()]);
         assert!(d.share_dir("../../etc").is_none());
-        assert!(d.media_path(&s.id, "../share").is_none());
-        assert!(d.media_path(&s.id, "hd").is_some());
+        assert!(d.media_path(&s.id, "../share", 0).is_none());
+        assert_ne!(d.media_path(&s.id, "hd", 0).unwrap(), d.media_path(&s.id, "hd", 1).unwrap());
         assert!(d.load_share("0123456789abcdeF").is_err());
         #[cfg(unix)]
         {

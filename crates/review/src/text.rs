@@ -45,6 +45,25 @@ pub fn marker_name(author: &str, text: &str) -> String {
     if author.is_empty() { head } else { format!("{author}: {head}") }
 }
 
+/// "No comments yet", "1 comment", "12 comments · 5 done".
+pub fn count_label(n: usize, done: usize) -> String {
+    let all = match n {
+        0 => "No comments yet".to_string(),
+        1 => "1 comment".to_string(),
+        n => format!("{n} comments"),
+    };
+    match done {
+        0 => all,
+        d if d == n => format!("{all} · all done"),
+        d => format!("{all} · {d} done"),
+    }
+}
+
+/// What a done comment says: "Done", or "Done · Claude" when it is known who marked it.
+pub fn done_label(by: &str) -> String {
+    if by.is_empty() { "Done".to_string() } else { format!("Done · {by}") }
+}
+
 /// Escape text for HTML element content and quoted attribute values.
 pub fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 16);

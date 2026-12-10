@@ -59,6 +59,8 @@ fn share(f: &Fixture, id: &str, range_start: Tick) -> ShareRecord {
         created_unix: 1,
         expires_unix: None,
         revoked: false,
+        revision: 0,
+        submitted_unix: None,
     };
     f.dir.save_share(&r).unwrap();
     r
@@ -214,7 +216,7 @@ fn share_needs_a_saved_project_and_makes_a_private_link() {
     }
     assert!(!f.s.review.rendering(), "renders finished");
     for r in &rec.renditions {
-        let p = f.dir.media_path(id, &r.name).unwrap();
+        let p = f.dir.media_path(id, &r.name, 0).unwrap();
         assert!(p.is_file(), "{} rendered", r.name);
         let head = std::fs::read(&p).unwrap();
         assert_eq!(&head[4..8], b"ftyp");
@@ -291,4 +293,118 @@ fn review_funnel_reads_tailscale_and_only_points_links_at_a_working_funnel() {
     assert_eq!(v["stop"], "tailscale --socket=/var/run/ts.sock funnel --https=443 off");
     assert_eq!(sockets.lock().unwrap().last().map(String::as_str), Some("/var/run/ts.sock"));
     assert_eq!(f.s.execute("review.config", json!({})).unwrap()["publicBaseUrl"], "https://cut.tail0.ts.net");
+}
+
+const NOTE: [&str; 3] = ["00000000000000c1", "00000000000000c2", "00000000000000c3"];
+
+/// How a sequence's markers look: (comment, done, name).
+fn looks(s: &Session, seq: ItemId) -> Vec<(String, bool, String)> {
+    markers(s, seq).iter().map(|m| (m.comment.clone(), review::is_done(m), m.name.clone())).collect()
+}
+
+#[test]
+fn notes_are_marked_done_from_the_app_or_the_page_and_their_markers_follow() {
+    let mut f = fixture();
+    share(&f, SHARE, Tick::ZERO);
+    for (i, text) in ["trim it", "louder", "wrong take"].iter().enumerate() {
+        f.dir.append_event(SHARE, &ev(&format!("e{i}"), EventKind::Add, NOTE[i], text, 100 * (i as i64 + 1), "d")).unwrap();
+    }
+    review::sync(&mut f.s).unwrap();
+    assert!(markers(&f.s, f.seq).iter().all(|m| m.custom_color == Some(review::TODO)), "a new note is not done");
+    // an agent marks one by its note id, one by its marker: the page's log has both
+    let notes = f.s.execute("review.notes", json!({"status": "open"})).unwrap();
+    assert_eq!((notes["open"].as_u64(), notes["notes"][0]["note"].as_str()), (Some(3), Some(NOTE[0])));
+    let marker = notes["notes"][1]["marker"].clone();
+    let steps = f.s.history.undo.len();
+    let v = f.s.execute("review.markDone", json!({"note": NOTE[0], "by": "Claude"})).unwrap();
+    assert_eq!(v["changed"], 1);
+    f.s.execute("review.markDone", json!({"marker": marker, "by": "Claude"})).unwrap();
+    assert_eq!(f.s.history.undo.len(), steps + 1, "notes marked one after another are one undo step");
+    let fold = filmcraft_review::model::fold(&f.dir.read_events(SHARE).unwrap());
+    assert_eq!(fold.iter().map(|c| (c.done, c.done_by.as_str())).collect::<Vec<_>>(), [(true, "Claude"), (true, "Claude"), (false, "")]);
+    let want = [("trim it", true, "✓ Ana: trim it"), ("louder", true, "✓ Ana: louder"), ("wrong take", false, "Ana: wrong take")];
+    assert_eq!(looks(&f.s, f.seq), want.map(|(a, b, c)| (a.to_string(), b, c.to_string())));
+    let n = f.s.execute("review.notes", json!({})).unwrap();
+    assert_eq!((n["open"].as_u64(), n["done"].as_u64()), (Some(1), Some(2)));
+    // the reviewer un-ticks one on the page, and edits a done one, which stays done
+    f.dir.append_event(SHARE, &ev("e4", EventKind::Reopen, NOTE[0], "", 0, "d")).unwrap();
+    f.dir.append_event(SHARE, &ev("e5", EventKind::Edit, NOTE[1], "much louder", 0, "d")).unwrap();
+    assert_eq!(review::sync(&mut f.s).unwrap()["applied"], 2);
+    let l = looks(&f.s, f.seq);
+    assert_eq!((l[0].1, l[0].2.as_str()), (false, "Ana: trim it"));
+    assert_eq!((l[1].1, l[1].2.as_str()), (true, "✓ Ana: much louder"));
+    // a marker whose look was undone gets it back when it is marked again
+    f.s.undo();
+    f.s.execute("review.markDone", json!({"note": NOTE[0]})).unwrap();
+    assert!(looks(&f.s, f.seq).iter().take(2).all(|l| l.1));
+    // an unknown note changes nothing at all
+    assert!(f.s.execute("review.markDone", json!({"notes": [NOTE[2], "00000000000000ff"]})).is_err());
+    assert!(!looks(&f.s, f.seq)[2].1);
+    for bad in [json!({}), json!({"note": "../x"}), json!({"marker": 999_999})] {
+        assert!(f.s.execute("review.markDone", bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_marker_placed_by_hand_is_a_note_too() {
+    let mut f = fixture();
+    let m = f.s.execute("markers.add", json!({"time": 0, "comment": "too slow"})).unwrap()["marker"].clone();
+    assert_eq!(f.s.execute("review.notes", json!({})).unwrap()["notes"][0]["done"], false);
+    assert_eq!(markers(&f.s, f.seq)[0].custom_color, Some(review::TODO));
+    f.s.execute("review.markDone", json!({"marker": m})).unwrap();
+    assert!(review::is_done(&markers(&f.s, f.seq)[0]));
+    f.s.execute("review.markDone", json!({"marker": m, "done": false})).unwrap();
+    assert!(!review::is_done(&markers(&f.s, f.seq)[0]));
+}
+
+#[test]
+fn a_resubmit_keeps_the_link_its_comments_and_what_is_done() {
+    fn render(f: &mut Fixture) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while f.s.review.rendering() && std::time::Instant::now() < deadline {
+            f.s.poll_persistence();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!f.s.review.rendering(), "renders finished");
+    }
+    let mut f = fixture();
+    assert!(f.s.execute("review.resubmit", json!({})).is_err(), "nothing to resubmit yet");
+    let first = f.s.execute("review.share", json!({})).unwrap();
+    let id = first["share"].as_str().unwrap().to_string();
+    assert!(f.s.execute("review.resubmit", json!({})).is_err(), "still rendering the first cut");
+    render(&mut f);
+    // two notes on it; one is dealt with, and the cut grows so that note's marker moves along
+    let rate = FrameRate::FPS_29_97;
+    f.dir.append_event(&id, &ev("e1", EventKind::Add, NOTE[0], "trim it", 0, "d")).unwrap();
+    review::sync(&mut f.s).unwrap();
+    f.s.execute("review.markDone", json!({"note": NOTE[0], "by": "Claude"})).unwrap();
+    f.s.edit_sequence("Longer", |q, _, _| {
+        q.mark_in = Some(Tick::ZERO);
+        q.mark_out = Some(FrameRate::FPS_29_97.tick_of(20));
+        q.markers[0].start = FrameRate::FPS_29_97.tick_of(7);
+        Ok(())
+    })
+    .unwrap();
+    let old = f.dir.load_share(&id).unwrap();
+    let v = f.s.execute("review.resubmit", json!({"range": "inOut"})).unwrap();
+    assert_eq!((v["link"].clone(), v["share"].as_str(), v["revision"].as_u64()), (first["link"].clone(), Some(id.as_str()), Some(1)));
+    assert_eq!(f.dir.load_share(&id).unwrap(), old, "the link keeps the cut it has while the new one renders");
+    render(&mut f);
+    let rec = f.dir.load_share(&id).unwrap();
+    assert_eq!((rec.revision, &rec.token, rec.created_unix, Some(rec.duration_frames)), (1, &old.token, old.created_unix, v["frames"].as_i64()));
+    assert!(rec.submitted_unix.is_some());
+    for r in &rec.renditions {
+        assert!(f.dir.media_path(&id, &r.name, 1).unwrap().is_file(), "{} of the new cut", r.name);
+        assert!(!f.dir.media_path(&id, &r.name, 0).unwrap().exists(), "{} of the old cut is gone", r.name);
+    }
+    let c = filmcraft_review::model::fold(&f.dir.read_events(&id).unwrap());
+    assert_eq!(c.iter().map(|c| (c.text.as_str(), c.done, c.frame)).collect::<Vec<_>>(), [("trim it", true, 7)], "the note sits where its marker is");
+    // the move is the page's business: the marker stays where it is
+    review::sync(&mut f.s).unwrap();
+    assert_eq!(markers(&f.s, f.seq)[0].start, rate.tick_of(7));
+    assert_eq!(f.s.execute("review.list", json!({})).unwrap()["shares"].as_array().unwrap().len(), 1);
+    // a revoked link stays dead
+    f.s.execute("review.revoke", json!({"share": id})).unwrap();
+    assert!(f.s.execute("review.resubmit", json!({})).is_err());
+    assert!(f.s.execute("review.resubmit", json!({"share": id})).is_err());
 }

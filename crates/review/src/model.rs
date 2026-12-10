@@ -52,9 +52,21 @@ pub struct ShareRecord {
     pub expires_unix: Option<i64>,
     #[serde(default)]
     pub revoked: bool,
+    /// How often the link was resubmitted (`review.resubmit`): the same link and comments, a new
+    /// render. Also in the rendered files' names, so a new cut never mixes with the old one.
+    #[serde(default)]
+    pub revision: u32,
+    /// When the cut on the link was submitted (`None`: when the link was made).
+    #[serde(default)]
+    pub submitted_unix: Option<i64>,
 }
 
 impl ShareRecord {
+    /// When the cut on the link was submitted.
+    pub fn submitted(&self) -> i64 {
+        self.submitted_unix.unwrap_or(self.created_unix)
+    }
+
     /// Not revoked and not past its expiry at `now` (Unix seconds).
     pub fn is_live(&self, now: i64) -> bool {
         !self.revoked && self.format <= SHARE_FORMAT && self.expires_unix.is_none_or(|e| now < e)
@@ -68,9 +80,16 @@ pub enum EventKind {
     Add,
     Edit,
     Delete,
+    /// The note is dealt with (from the page, or from the app: `review.markDone`).
+    Done,
+    /// It is not dealt with after all.
+    Reopen,
+    /// The note's frame in a resubmitted cut (written by the app only).
+    Move,
 }
 
-/// One line of `events.jsonl`: a reviewer added, edited or deleted a comment.
+/// One line of `events.jsonl`: something that happened to a comment. Written by the server (what
+/// reviewers do) and by the app (`review.markDone`, `review.resubmit`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommentEvent {
@@ -79,13 +98,13 @@ pub struct CommentEvent {
     pub kind: EventKind,
     /// The comment this event is about (random hex; also in the marker's link).
     pub comment: String,
-    /// Reviewer's name (Add; Edit/Delete repeat it).
+    /// Reviewer's name (Add; Edit/Delete repeat it). Done/Reopen: who marked it.
     #[serde(default)]
     pub author: String,
     /// Full comment text (Add, Edit).
     #[serde(default)]
     pub text: String,
-    /// Frame of the rendered file (Add).
+    /// Frame of the rendered file (Add, Move).
     #[serde(default)]
     pub frame: i64,
     /// SHA-256 (hex) of the device secret that wrote the comment: only that device may change it.
@@ -95,7 +114,7 @@ pub struct CommentEvent {
 }
 
 /// A comment as it stands after its events, as the page sees it (no device hash).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comment {
     pub id: String,
@@ -105,33 +124,74 @@ pub struct Comment {
     pub at_unix: i64,
     #[serde(default)]
     pub edited: bool,
+    /// Marked done.
+    #[serde(default)]
+    pub done: bool,
+    /// Who marked it done (may be empty).
+    #[serde(default)]
+    pub done_by: String,
+}
+
+impl Comment {
+    /// The comment an Add event makes.
+    pub fn of(e: &CommentEvent) -> Comment {
+        Comment { id: e.comment.clone(), author: e.author.clone(), text: e.text.clone(), frame: e.frame, at_unix: e.at_unix, ..Default::default() }
+    }
+
+    /// Apply a later event that changes the comment in place. Returns whether anything changed.
+    pub fn change(&mut self, e: &CommentEvent) -> bool {
+        match e.kind {
+            EventKind::Edit if self.text != e.text => {
+                self.text = e.text.clone();
+                self.edited = true;
+            }
+            EventKind::Done if !self.done => {
+                self.done = true;
+                self.done_by = e.author.clone();
+            }
+            EventKind::Reopen if self.done => {
+                self.done = false;
+                self.done_by.clear();
+            }
+            EventKind::Move if self.frame != e.frame && e.frame >= 0 => self.frame = e.frame,
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The order comments are listed in: by frame, then by time.
+pub fn sort(comments: &mut [Comment]) {
+    comments.sort_by(|a, b| a.frame.cmp(&b.frame).then(a.at_unix.cmp(&b.at_unix)));
 }
 
 /// Fold a comment log into the comments that stand, ordered by frame then time. Events for an
-/// unknown comment, and edits or deletes from another device, are ignored.
+/// unknown comment, and edits or deletes from another device, are ignored. Anyone with the link
+/// may mark a comment done or not done.
 pub fn fold(events: &[CommentEvent]) -> Vec<Comment> {
     let mut out: Vec<(Comment, String)> = Vec::new();
     for e in events {
         match e.kind {
             EventKind::Add => {
                 if !out.iter().any(|(c, _)| c.id == e.comment) {
-                    out.push((
-                        Comment { id: e.comment.clone(), author: e.author.clone(), text: e.text.clone(), frame: e.frame, at_unix: e.at_unix, edited: false },
-                        e.device.clone(),
-                    ));
+                    out.push((Comment::of(e), e.device.clone()));
                 }
             }
             EventKind::Edit => {
                 if let Some((c, _)) = out.iter_mut().find(|(c, d)| c.id == e.comment && *d == e.device) {
-                    c.text = e.text.clone();
-                    c.edited = true;
+                    c.change(e);
+                }
+            }
+            EventKind::Done | EventKind::Reopen | EventKind::Move => {
+                if let Some((c, _)) = out.iter_mut().find(|(c, _)| c.id == e.comment) {
+                    c.change(e);
                 }
             }
             EventKind::Delete => out.retain(|(c, d)| !(c.id == e.comment && *d == e.device)),
         }
     }
     let mut v: Vec<Comment> = out.into_iter().map(|(c, _)| c).collect();
-    v.sort_by(|a, b| a.frame.cmp(&b.frame).then(a.at_unix.cmp(&b.at_unix)));
+    sort(&mut v);
     v
 }
 
@@ -151,6 +211,9 @@ pub struct ShareInfo {
     /// Renditions whose file is ready, smallest first.
     pub renditions: Vec<Rendition>,
     pub comments: Vec<Comment>,
+    /// The share's revision: the files are `v/<name>.mp4?v=<revision>`.
+    #[serde(default)]
+    pub revision: u32,
 }
 
 #[cfg(test)]
@@ -187,6 +250,26 @@ mod tests {
     }
 
     #[test]
+    fn anyone_with_the_link_marks_a_note_done_and_a_resubmit_moves_it() {
+        let mut log = vec![
+            ev(EventKind::Add, "c1", "d1", "first", 40, 1),
+            ev(EventKind::Add, "c2", "d1", "second", 60, 2),
+            ev(EventKind::Done, "c1", "", "", 0, 3),
+            ev(EventKind::Done, "gone", "", "", 0, 4),
+        ];
+        let v = fold(&log);
+        assert_eq!(
+            v.iter().map(|c| (c.id.as_str(), c.done, c.done_by.as_str(), c.frame)).collect::<Vec<_>>(),
+            [("c1", true, "Ana", 40), ("c2", false, "", 60)]
+        );
+        log.push(ev(EventKind::Reopen, "c1", "other", "", 0, 5));
+        log.push(ev(EventKind::Move, "c1", "", "", 90, 6));
+        log.push(ev(EventKind::Move, "c2", "", "", -5, 7));
+        let v = fold(&log);
+        assert_eq!(v.iter().map(|c| (c.id.as_str(), c.done, c.frame)).collect::<Vec<_>>(), [("c2", false, 60), ("c1", false, 90)]);
+    }
+
+    #[test]
     fn a_share_is_live_until_revoked_or_expired() {
         let mut s = ShareRecord {
             format: SHARE_FORMAT,
@@ -207,6 +290,8 @@ mod tests {
             created_unix: 0,
             expires_unix: Some(100),
             revoked: false,
+            revision: 0,
+            submitted_unix: None,
         };
         assert!(s.is_live(99));
         assert!(!s.is_live(100));
