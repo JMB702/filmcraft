@@ -294,7 +294,9 @@ mod tests {
 
     /// Whether the pass `ctx` runs now builds an AccessKit tree.
     fn builds_tree(ctx: &egui::Context) -> bool {
-        ctx.run_ui(egui::RawInput::default(), |_| {}).platform_output.accesskit_update.is_some()
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        output.platform_output.accesskit_update.is_some()
     }
 
     /// Trees the control channel turned on go off a minute after the last request that read them, later while a

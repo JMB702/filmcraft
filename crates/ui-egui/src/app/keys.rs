@@ -41,36 +41,78 @@ impl FilmcraftApp {
         crate::panels::multicam::after_input(self, ctx);
     }
 
-    /// Space plays and stops wherever the last click landed, as in Premiere: a button, a panel tab or a list row that
-    /// a click focused does not take a plain Space as its activation, so the press reaches the command bound to it
-    /// (Play/Stop). The focus is given up before the runtime routes the pass's keys. A text field or editor keeps its
-    /// Space, and so do an open menu or dialog and a control the keyboard (Tab) or assistive technology reached, whose
-    /// focus ring shows: there Space is the control's.
-    pub(crate) fn space_plays(&mut self, ctx: &egui::Context, raw_input: &egui::RawInput) {
-        let mut space = false;
+    /// The shortcuts come first, as in Premiere: a key bound to one of the app's commands runs it whatever the last
+    /// click landed on. The runtime gives a key to the control a click focused (a panel tab presses on Space, a list
+    /// takes the arrows, Home, End and typed letters) and, with nothing focused, reads the arrows as nudges of the
+    /// window's canvas (the monitors'), so Play/Stop, stepping and the other plain-key shortcuts died after ordinary
+    /// clicks. Here, before the runtime routes the pass's keys, each press the keymap binds to an app command where
+    /// the panel in focus is (plain, Shift and Alt chords; Cmd and Ctrl chords are the menus') is taken out of the
+    /// input and fired as that key's command, and the clicked control gives up the focus. A text field or editor keeps
+    /// its keys, and so do an open menu or dialog and a control the keyboard (Tab) or assistive technology reached,
+    /// whose focus ring shows. Tab, Escape, Enter, Delete and Backspace stay the runtime's: controls and the canvas
+    /// tools act on them.
+    pub(crate) fn shortcuts_first(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        use craft::keymap::{Chord, Key, Lookup, Mods};
         for event in &raw_input.events {
             match event {
                 egui::Event::PointerButton { pressed: true, .. } => self.focus_by_pointer = true,
                 egui::Event::Key { key: egui::Key::Tab, pressed: true, .. } | egui::Event::AccessKitActionRequest(_) => {
                     self.focus_by_pointer = false;
                 }
-                egui::Event::Key { key: egui::Key::Space, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none() => {
-                    space = true;
-                }
                 _ => {}
             }
         }
-        if !space || !self.focus_by_pointer {
-            return;
-        }
-        let Some(focused) = ctx.memory(|memory| memory.focused()) else { return };
+        let focused = ctx.memory(|memory| memory.focused());
         let types = ctx.text_edit_focused()
             || craft::ui::runtime::focus::focused_rec(ctx)
                 .is_some_and(|rec| rec.stop.text || craft::ui::runtime::focus::takes_letters(&rec.stop.keys) || rec.stop.keys.is_document_editor());
-        if types || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys) {
+        let keyboard_focus = focused.is_some() && !self.focus_by_pointer;
+        let layer_open = craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
+        let Some(keymap) = craft::ui::runtime::commands::keymap(ctx) else { return };
+        let ours = !types && !keyboard_focus && !layer_open;
+        let platform = craft::keymap::egui::platform(ctx);
+        let panel = self.ui.focused.context_name();
+        let active = craft::keymap::Active::panel(panel);
+        let active = if filmcraft_engine::shortcuts::PANELS.contains(&panel) { active } else { craft::keymap::Active::NONE };
+        let mut fired = Vec::new();
+        let mut taken = std::mem::take(&mut self.shortcut_keys_down);
+        let app = &*self;
+        raw_input.events.retain(|event| {
+            let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event else { return true };
+            if !*pressed {
+                // the release of a press taken here: the runtime never saw the press
+                let Some(at) = taken.iter().position(|down| down == key) else { return true };
+                taken.swap_remove(at);
+                return false;
+            }
+            if !ours || matches!(key, egui::Key::Tab | egui::Key::Escape | egui::Key::Enter | egui::Key::Backspace | egui::Key::Delete) {
+                return true;
+            }
+            let mods = Mods::from_egui(modifiers, platform);
+            let Some(chord_key) = Key::from_egui(*key) else { return true };
+            if mods.cmd || mods.ctrl {
+                return true;
+            }
+            let Lookup::Run(command) = keymap.lookup(&Chord::new(mods, chord_key), false, &active) else { return true };
+            // a craft built-in, or one of the app's commands that is disabled now: the runtime declines or runs it
+            if app.session.shortcuts.command(&command.id).is_none() || !super::menus::state_of(app, &command.id).0 {
+                return true;
+            }
+            let phase = if *repeat { FirePhase::Repeat } else { FirePhase::Press };
+            fired.push(Fired::new(command, FireSource::Key, phase, 0.0));
+            if !taken.contains(key) {
+                taken.push(*key);
+            }
+            false
+        });
+        self.shortcut_keys_down = taken;
+        if fired.is_empty() {
             return;
         }
-        ctx.memory_mut(|memory| memory.surrender_focus(focused));
+        self.fired.extend(fired);
+        if let Some(focused) = focused {
+            ctx.memory_mut(|memory| memory.surrender_focus(focused));
+        }
     }
 
     /// Runs one fired command through the route chain, after the rules of its source.

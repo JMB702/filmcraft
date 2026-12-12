@@ -249,8 +249,10 @@ pub struct FilmcraftApp {
     /// them on (they stay off, or on only for the platform's assistive technology).
     pub(crate) access_kept_until: Option<web_time::Instant>,
     /// Whether a pointer press, not the keyboard (Tab) or assistive technology, last moved the keyboard focus: a
-    /// control a click focused gives a plain Space up to Play/Stop (`Self::space_plays`).
+    /// control a click focused gives the shortcut keys up to their commands (`Self::shortcuts_first`).
     pub(crate) focus_by_pointer: bool,
+    /// The keys whose press `Self::shortcuts_first` took from the runtime, until their release (which it takes too).
+    pub(crate) shortcut_keys_down: Vec<egui::Key>,
     /// The running control server; dropping it stops the server, so the app holds it beside `control`.
     #[allow(dead_code)] // held for its drop
     #[cfg(not(target_arch = "wasm32"))]
