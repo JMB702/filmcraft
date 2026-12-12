@@ -63,6 +63,8 @@ impl FilmcraftApp {
             offer_recovery,
             control: None,
             resizes: Vec::new(),
+            access_kept_until: None,
+            focus_by_pointer: true,
             #[cfg(not(target_arch = "wasm32"))]
             control_listener: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -529,6 +531,7 @@ impl eframe::App for FilmcraftApp {
     /// (`WindowInput::Dropped`).
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         crate::framework::before_input(ctx, self);
+        self.space_plays(ctx, raw_input);
         self.native_window_focused = Some(raw_input.focused);
         // Only the person's own input proves the window is seen: a control client's is not here yet.
         let used = !self.control_input_only && occlusion::used(&raw_input.events);

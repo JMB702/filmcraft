@@ -295,3 +295,23 @@ fn program_monitor_plays_on_while_a_value_is_dragged() {
     assert!(frames.len() >= 5, "the picture kept playing during the drag: frames shown {frames:?}");
     assert!(newest > at_rest.revision, "the picture showed the dragged value, not only the one from before");
 }
+
+/// AccessKit trees cost every pass a node per widget, so the app builds none while control requests do not read them
+/// (engine commands, `perf.stats`); the first `ui.*` request turns them on and is answered from a fresh tree.
+#[test]
+fn access_trees_are_built_only_for_requests_that_read_them() {
+    let mut d = Driver::demo();
+    let builds = |d: &mut Driver| {
+        d.frames(2);
+        craft::ui::runtime::windows::WindowHost::of(&d.harness.ctx).access_tree_view(egui::ViewportId::ROOT).is_some()
+    };
+    // the harness turns AccessKit on for its own queries; the app alone would not
+    d.harness.ctx.disable_accesskit();
+    assert!(!builds(&mut d), "off once nothing reads it");
+    d.exec("markers.add", json!({}));
+    d.ok("perf.stats", json!({}));
+    assert!(!builds(&mut d), "engine commands and perf.stats read no tree");
+    let elements = d.ok("ui.elements", json!({"prefix": "timeline"}));
+    assert!(elements.as_array().is_some_and(|e| !e.is_empty()) || elements.as_object().is_some_and(|e| !e.is_empty()), "answered from a tree: {elements}");
+    assert!(builds(&mut d), "on while requests read it");
+}

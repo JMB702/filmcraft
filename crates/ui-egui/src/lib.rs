@@ -245,6 +245,12 @@ pub struct FilmcraftApp {
     pub(crate) control: Option<craft::automation::ControlChannel>,
     /// The `ui.resize` requests waiting for the window to present a frame at their size.
     pub(crate) resizes: Vec<app::control::ResizeWait>,
+    /// Until when the control channel keeps AccessKit trees on for `ui.*` requests; `None` while it has not turned
+    /// them on (they stay off, or on only for the platform's assistive technology).
+    pub(crate) access_kept_until: Option<web_time::Instant>,
+    /// Whether a pointer press, not the keyboard (Tab) or assistive technology, last moved the keyboard focus: a
+    /// control a click focused gives a plain Space up to Play/Stop (`Self::space_plays`).
+    pub(crate) focus_by_pointer: bool,
     /// The running control server; dropping it stops the server, so the app holds it beside `control`.
     #[allow(dead_code)] // held for its drop
     #[cfg(not(target_arch = "wasm32"))]

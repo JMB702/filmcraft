@@ -41,6 +41,38 @@ impl FilmcraftApp {
         crate::panels::multicam::after_input(self, ctx);
     }
 
+    /// Space plays and stops wherever the last click landed, as in Premiere: a button, a panel tab or a list row that
+    /// a click focused does not take a plain Space as its activation, so the press reaches the command bound to it
+    /// (Play/Stop). The focus is given up before the runtime routes the pass's keys. A text field or editor keeps its
+    /// Space, and so do an open menu or dialog and a control the keyboard (Tab) or assistive technology reached, whose
+    /// focus ring shows: there Space is the control's.
+    pub(crate) fn space_plays(&mut self, ctx: &egui::Context, raw_input: &egui::RawInput) {
+        let mut space = false;
+        for event in &raw_input.events {
+            match event {
+                egui::Event::PointerButton { pressed: true, .. } => self.focus_by_pointer = true,
+                egui::Event::Key { key: egui::Key::Tab, pressed: true, .. } | egui::Event::AccessKitActionRequest(_) => {
+                    self.focus_by_pointer = false;
+                }
+                egui::Event::Key { key: egui::Key::Space, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none() => {
+                    space = true;
+                }
+                _ => {}
+            }
+        }
+        if !space || !self.focus_by_pointer {
+            return;
+        }
+        let Some(focused) = ctx.memory(|memory| memory.focused()) else { return };
+        let types = ctx.text_edit_focused()
+            || craft::ui::runtime::focus::focused_rec(ctx)
+                .is_some_and(|rec| rec.stop.text || craft::ui::runtime::focus::takes_letters(&rec.stop.keys) || rec.stop.keys.is_document_editor());
+        if types || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys) {
+            return;
+        }
+        ctx.memory_mut(|memory| memory.surrender_focus(focused));
+    }
+
     /// Runs one fired command through the route chain, after the rules of its source.
     fn run_fired(&mut self, ctx: &egui::Context, mut fired: Fired) {
         // The framework's Edit ▸ Delete (bound to Delete and Backspace) is the app's Clear; the engine has no

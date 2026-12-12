@@ -13,6 +13,15 @@ const QUITTING: &str = "the app is quitting";
 /// The reason the waiting replies of the agent link's channel get when its server stops or restarts.
 #[cfg(not(target_arch = "wasm32"))]
 const AGENTS_STOPPED: &str = "the agent connection closed: the ArtCraft Launcher's switch or Settings › AI Integrations changed";
+/// How long AccessKit trees stay on after the last request that reads them: a client's next `ui.*` request a moment
+/// later finds a tree ready, and a window nobody inspects stops paying for one.
+const ACCESS_KEEP: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a control request reads the window's access tree: every `ui.*` method (elements, clicks by key, inspect,
+/// screenshots and their regions) may; engine commands and `perf.stats` never do.
+fn reads_access_tree(method: &str) -> bool {
+    method.starts_with("ui.")
+}
 
 impl FilmcraftApp {
     // ---------------------------------------------------------------- control channel
@@ -56,16 +65,32 @@ impl FilmcraftApp {
                 self.control = Some(craft::automation::ControlChannel::new(requests));
             }
         }
-        let Some(mut channel) = self.control.take() else { return };
         let host = WindowHost::of(ctx);
-        // The access tree is what `ui.click {id}`, `ui.elements` and the screenshot regions read.
-        host.keep_access_trees();
+        let now = motion::now();
+        let Some(mut channel) = self.control.take() else {
+            self.let_access_trees_go(ctx, now, false);
+            return;
+        };
+        // The access tree is what `ui.click {id}`, `ui.elements` and the screenshot regions read. Building it costs
+        // every pass a node per widget (a third of a pass on a timeline of a few thousand clips, enough to drop
+        // frames in playback), so it is on only while requests read it: the first such request waits one pass for it.
+        let tree_ready = host.access_tree(egui::ViewportId::ROOT).is_some();
         self.answer_resizes(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         let mut looked = false;
-        while self.resizes.is_empty()
-            && let Some(req) = channel.next_request()
-        {
+        let waits_for_tree = std::cell::Cell::new(false);
+        while self.resizes.is_empty() {
+            let Some(req) = channel.next_request_if(|req| {
+                let wanted = tree_ready || !reads_access_tree(&req.method);
+                waits_for_tree.set(!wanted);
+                wanted
+            }) else {
+                break;
+            };
+            // a tree this channel turned on stays on while requests keep reading it
+            if reads_access_tree(&req.method) && self.access_kept_until.is_some() {
+                self.access_kept_until = Some(now + ACCESS_KEEP);
+            }
             // An outside tool may have just written the project file: the reply describes (and edits)
             // what is on disk now, not the project from before (reloaded, or asked about when there
             // are unsaved changes here). One `stat` while the file is unchanged.
@@ -94,7 +119,15 @@ impl FilmcraftApp {
                 break;
             }
         }
+        if waits_for_tree.get() {
+            self.access_kept_until = Some(now + ACCESS_KEEP);
+            host.keep_access_trees();
+            host.paint_while_hidden();
+            ctx.request_repaint();
+        }
         channel.poll_access_trees(ctx);
+        let busy = channel.captures.any_pending();
+        self.let_access_trees_go(ctx, now, busy);
         let document = Some(self.control_document());
         channel.captures.note_windows(&host, document);
         let finished = channel.captures.drain(motion::now(), document);
@@ -106,6 +139,20 @@ impl FilmcraftApp {
             ctx.request_repaint();
         }
         self.control = Some(channel);
+    }
+
+    /// Turns AccessKit trees off once `ACCESS_KEEP` has passed since the last request that read them, unless a
+    /// screenshot still waits (`busy`). Only trees this channel turned on: with the platform's assistive technology
+    /// active, eframe turned them on and keeps them (a screen reader that activates while the channel holds them on
+    /// is let go with them, and gets them back at its next activation).
+    fn let_access_trees_go(&mut self, ctx: &egui::Context, now: web_time::Instant, busy: bool) {
+        if busy && self.access_kept_until.is_some() {
+            self.access_kept_until = Some(now + ACCESS_KEEP);
+        }
+        if self.access_kept_until.is_some_and(|until| now >= until) {
+            self.access_kept_until = None;
+            ctx.disable_accesskit();
+        }
     }
 
     /// The end of every UI pass: answer the input waiters once the pass consumed the last
@@ -243,5 +290,31 @@ mod tests {
         assert!(!first.same_document(b), "another sequence is another document");
         app.session.execute("markers.add", json!({})).unwrap();
         assert!(!b.same_document(app.control_document()), "an edit changes what the capture shows");
+    }
+
+    /// Whether the pass `ctx` runs now builds an AccessKit tree.
+    fn builds_tree(ctx: &egui::Context) -> bool {
+        ctx.run_ui(egui::RawInput::default(), |_| {}).platform_output.accesskit_update.is_some()
+    }
+
+    /// Trees the control channel turned on go off a minute after the last request that read them, later while a
+    /// screenshot waits; trees it did not turn on (the platform's screen reader) stay on.
+    #[test]
+    fn the_channel_lets_its_access_trees_go_after_a_quiet_minute() {
+        let ctx = egui::Context::default();
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default(), &ctx);
+        let t0 = web_time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        ctx.enable_accesskit();
+        app.let_access_trees_go(&ctx, t0 + s(3600), false);
+        assert!(builds_tree(&ctx), "a screen reader's trees are not the channel's to turn off");
+        app.access_kept_until = Some(t0 + super::ACCESS_KEEP);
+        app.let_access_trees_go(&ctx, t0 + s(59), false);
+        assert!(builds_tree(&ctx), "still inside the minute");
+        app.let_access_trees_go(&ctx, t0 + s(61), true);
+        assert!(builds_tree(&ctx), "a waiting screenshot keeps them");
+        app.let_access_trees_go(&ctx, t0 + s(61 + 61), false);
+        assert_eq!(app.access_kept_until, None);
+        assert!(!builds_tree(&ctx), "a quiet minute after the screenshot lets them go");
     }
 }
