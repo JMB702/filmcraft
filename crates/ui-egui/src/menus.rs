@@ -1111,7 +1111,9 @@ fn route_command(
                 }
             };
             let fired = craft::ui::runtime::commands::fire(ctx, command, craft::ui::runtime::commands::FireSource::Menu);
-            if !fired {
+            // Fork: Zoom to Sequence's fit also runs through the view's `fit_requested`, which needs no Timeline in
+            // focus, so it is no error when no Timeline took the fired fit.
+            if !fired && id != "view.zoomToSequence" {
                 return Err("there is no Timeline to zoom".into());
             }
             return Ok(Value::Null);

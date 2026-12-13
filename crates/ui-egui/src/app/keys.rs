@@ -76,8 +76,18 @@ impl FilmcraftApp {
         let active = if filmcraft_engine::shortcuts::PANELS.contains(&panel) { active } else { craft::keymap::Active::NONE };
         let mut fired = Vec::new();
         let mut taken = std::mem::take(&mut self.shortcut_keys_down);
+        let mut text_due = std::mem::take(&mut self.shortcut_text_due);
         let app = &*self;
+        // A press taken here is followed by the character it typed, before any other key event (in this pass or a later
+        // one). The runtime reads a character no press came with as a press of its key, so it would run the command
+        // again: \ fitted and went straight back, and a digit reached the canvas's number keys. That character goes too.
         raw_input.events.retain(|event| {
+            match event {
+                egui::Event::Text(_) if std::mem::take(&mut text_due) => return false,
+                // a key event: the press taken typed nothing (an arrow, Home), or its character came already
+                egui::Event::Key { .. } => text_due = false,
+                _ => {}
+            }
             let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event else { return true };
             if !*pressed {
                 // the release of a press taken here: the runtime never saw the press
@@ -103,9 +113,11 @@ impl FilmcraftApp {
             if !taken.contains(key) {
                 taken.push(*key);
             }
+            text_due = true;
             false
         });
         self.shortcut_keys_down = taken;
+        self.shortcut_text_due = text_due;
         if fired.is_empty() {
             return;
         }

@@ -66,6 +66,7 @@ impl FilmcraftApp {
             access_kept_until: None,
             focus_by_pointer: true,
             shortcut_keys_down: Vec::new(),
+            shortcut_text_due: false,
             #[cfg(not(target_arch = "wasm32"))]
             control_listener: None,
             #[cfg(not(target_arch = "wasm32"))]

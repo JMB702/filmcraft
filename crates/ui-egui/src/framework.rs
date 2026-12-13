@@ -37,6 +37,18 @@ pub(crate) fn fixed_overrides() -> Overrides {
     let mut overrides = Overrides::new();
     overrides.insert(NavCommand::NextPane.id(), Vec::new());
     overrides.insert(NavCommand::PreviousPane.id(), Vec::new());
+    // Fork: the canvas's number keys (a tool's opacity, `toolOpacity.*` on 0-9 and Shift+0-9) are unbound too.
+    // FilmCraft's tools have no opacity, and those bindings outranked the user's own set: with Select Camera N
+    // cleared and the digits given to other commands, a digit still picked camera N (`run_fired` turns a fired
+    // opacity digit into it). The digits now run whatever the user's shortcut set binds them to; the default set
+    // binds 1-9 to Select Camera N.
+    // The timeline view's zoom keys (`timelineView.*`: =, +, - and \) likewise outranked the set while the Timeline
+    // had focus, and its \ fitted without Zoom to Sequence's way back. The app's View commands, which the menus
+    // fire into the view, keep the keys the set gives them.
+    let defs = craft::ui::canvas::OpacityDigit::defs().into_iter().chain(craft::timeline::ui::view::TimeCommand::defs());
+    for def in defs.flatten() {
+        overrides.insert(def.command.id.clone(), Vec::new());
+    }
     overrides
 }
 

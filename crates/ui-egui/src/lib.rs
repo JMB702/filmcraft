@@ -253,6 +253,8 @@ pub struct FilmcraftApp {
     pub(crate) focus_by_pointer: bool,
     /// The keys whose press `Self::shortcuts_first` took from the runtime, until their release (which it takes too).
     pub(crate) shortcut_keys_down: Vec<egui::Key>,
+    /// `Self::shortcuts_first` took a press and the character it typed has not come yet (it may come in a later pass).
+    pub(crate) shortcut_text_due: bool,
     /// The running control server; dropping it stops the server, so the app holds it beside `control`.
     #[allow(dead_code)] // held for its drop
     #[cfg(not(target_arch = "wasm32"))]
