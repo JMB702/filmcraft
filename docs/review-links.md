@@ -89,8 +89,10 @@ The project must be saved first (comments are matched to it by path).
 ## Delivery
 
 Three progressive H.264/AAC MP4 files with the movie header first (faststart), served with HTTP
-Range and cached as immutable (the address carries the revision, and an older one's is gone), rendered smallest first so the link
-plays as soon as the lightest is done: **low** (fits 640×360, about 0.5 Mb/s, for a weak phone
+Range and cached as immutable (the address carries the revision, and an older one's is gone), written by one export: the
+largest is rendered, on the GPU where it can be (Export ▸ GPU rendering: Auto, whatever the last
+export used), and the smaller ones are scaled from the same frames, so the link plays when all are
+done: **low** (fits 640×360, about 0.5 Mb/s, for a weak phone
 signal), **small** (fits 960×540, about 1.4 Mb/s, for phones) and **hd** (fits 1920×1080, about
 6 Mb/s). Links made before `low` existed have only small and hd, and work as before.
 

@@ -114,6 +114,60 @@ fn gif_frame_delays_add_up_to_the_duration() {
     assert_eq!(ms, 1000);
 }
 
+/// Copies are the same movie at smaller sizes: every frame, the same encoded sound, the same
+/// start offsets, and the picture a render at that size gives. The main file does not change.
+#[test]
+fn smaller_copies_are_the_same_movie() {
+    use filmcraft_isobmff::TrackKind::{Audio, Video};
+    let (p, seq, m) = project();
+    let settings = |name: &str, w: u32, h: u32| ExportSettings { path: tmp(name), frame_size: Some((w, h)), bitrate_kbps: 3000, ..Default::default() };
+    let run = |s: &ExportSettings| export(&p, seq, s, &m, &Progress::default()).unwrap();
+    run(&settings("alone.mp4", 320, 180));
+    run(&settings("alone-small.mp4", 160, 90));
+    let copy = |name: &str, width: u32, height: u32| SizeCopy { path: tmp(name), width, height, bitrate_kbps: 3000 };
+    let with = ExportSettings { copies: vec![copy("copy-a.mp4", 160, 90), copy("copy-b.mp4", 106, 60)], ..settings("with.mp4", 320, 180) };
+    let report = run(&with);
+    assert_eq!(report.extra_files, [tmp("copy-a.mp4"), tmp("copy-b.mp4")]);
+    assert_eq!(std::fs::read(tmp("alone.mp4")).unwrap(), std::fs::read(tmp("with.mp4")).unwrap(), "the main file is the one without copies");
+
+    let track = |name: &str, kind| {
+        let bytes = std::fs::read(tmp(name)).unwrap();
+        let file = filmcraft_isobmff::open(bytes.as_slice()).unwrap();
+        let t = file.track_of_kind(kind).unwrap();
+        (0..file.tracks[t].samples.len()).map(|i| file.read_sample(bytes.as_slice(), t, i).unwrap().to_vec()).collect::<Vec<_>>()
+    };
+    let open = |name: &str| filmcraft_codecs::open_bytes(name, std::fs::read(tmp(name)).unwrap().into()).unwrap();
+    for (name, size) in [("copy-a.mp4", (160, 90)), ("copy-b.mp4", (106, 60))] {
+        assert_eq!(track(name, Audio), track("with.mp4", Audio), "{name}: the same sound");
+        assert_eq!(track(name, Video).len(), track("with.mp4", Video).len(), "{name}: every frame");
+        let (a, b) = (open(name), open("with.mp4"));
+        assert_eq!(a.info().video.as_ref().map(|v| (v.width, v.height)), Some(size));
+        assert_eq!(a.info().duration, b.info().duration);
+    }
+    let picture = |name: &str| open(name).video_frame(FrameRequest::full(Tick(TICKS_PER_SECOND / 2))).unwrap().to_rgba8();
+    let (a, b) = (picture("copy-a.mp4"), picture("alone-small.mp4"));
+    let off = a.iter().zip(&b).map(|(x, y)| u64::from(x.abs_diff(*y))).sum::<u64>() as f64 / a.len() as f64;
+    assert!(a.len() == b.len() && off < 2.0, "the picture of a render at that size, {off:.2} levels off on average");
+}
+
+/// A copy that can't be written is refused before anything is rendered.
+#[test]
+fn copies_that_cannot_be_written_are_refused() {
+    let (p, seq, _) = project();
+    let copy = |width: u32, height: u32, path: &str| SizeCopy { path: tmp(path), width, height, bitrate_kbps: 1000 };
+    let base = ExportSettings { path: tmp("refused.mp4"), frame_size: Some((320, 180)), ..Default::default() };
+    let refused = |s: ExportSettings| Exporter::new(p.clone(), seq, &s, &Progress::default()).is_err();
+    for bad in [copy(640, 360, "r1.mp4"), copy(0, 0, "r1.mp4"), copy(u32::MAX, 2, "r1.mp4"), copy(160, 90, "refused.mp4")] {
+        assert!(refused(ExportSettings { copies: vec![bad.clone()], ..base.clone() }), "{bad:?}");
+    }
+    let two = vec![copy(160, 90, "r1.mp4"), copy(80, 44, "r1.mp4")];
+    assert!(refused(ExportSettings { copies: two, ..base.clone() }), "two copies in one file");
+    let one = vec![copy(160, 90, "r1.mp4")];
+    assert!(refused(ExportSettings { copies: one.clone(), bitrate_mode: BitrateMode::Vbr2Pass, ..base.clone() }), "two-pass");
+    assert!(refused(ExportSettings { copies: one, format: Format::MxfOp1a, path: tmp("refused.mxf"), ..base }), "MXF");
+    assert!(!std::path::Path::new(&tmp("r1.mp4")).exists());
+}
+
 #[test]
 fn prores_export_roundtrip() {
     let (p, seq, m) = project();

@@ -51,6 +51,7 @@ mod format;
 mod output;
 mod registry;
 mod run;
+mod shrink;
 mod stats;
 mod still_encode;
 
@@ -61,7 +62,7 @@ pub(crate) use encoders::FlacAudio;
 #[cfg(test)]
 use encoders::{aac_factory, h264_factory};
 pub use encoders::{apv_profile, dnx_profile, prores_profile};
-pub use format::{ColorSignal, DEFAULT_CRF, ExportSettings, Format, H264Pass};
+pub use format::{ColorSignal, DEFAULT_CRF, ExportSettings, Format, H264Pass, SizeCopy};
 use output::Out;
 pub use output::{OutputSink, path_is_file};
 #[cfg(test)]

@@ -389,6 +389,20 @@ pub struct ExportSettings {
     /// MP4 video outputs require read and write access for fast-start finalization.
     #[serde(skip)]
     pub output_file: Option<Arc<std::fs::File>>,
+    /// Smaller copies of the same movie, written from the same rendered frames and the same
+    /// encoded sound: each costs its scaling and encoding, not another render. MP4 and MOV, one
+    /// pass. Set by commands that need several sizes (review links), not by presets.
+    #[serde(skip)]
+    pub copies: Vec<SizeCopy>,
+}
+
+/// One of [`ExportSettings::copies`]: no larger than the main picture either way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SizeCopy {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_kbps: u32,
 }
 
 /// Colour description of the encoded stream (ITU-T H.273 code points).
@@ -491,6 +505,7 @@ impl Default for ExportSettings {
             signal: ColorSignal::default(),
             sink: None,
             output_file: None,
+            copies: Vec::new(),
         }
     }
 }

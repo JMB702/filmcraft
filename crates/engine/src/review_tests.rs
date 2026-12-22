@@ -199,6 +199,13 @@ fn share_needs_a_saved_project_and_makes_a_private_link() {
 
     let mut f = fixture();
     f.s.execute("review.config", json!({"publicBaseUrl": "https://review.example.net/"})).unwrap();
+    // a renderer that declines every export: the CPU renders, but the export must have asked
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    filmcraft_export::register_frame_renderer(|| {
+        ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        None
+    });
+    let jobs = f.s.jobs.len();
     let v = f.s.execute("review.share", json!({"expiresDays": 7})).unwrap();
     let link = v["link"].as_str().unwrap();
     let id = v["share"].as_str().unwrap();
@@ -215,6 +222,8 @@ fn share_needs_a_saved_project_and_makes_a_private_link() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(!f.s.review.rendering(), "renders finished");
+    assert_eq!(f.s.jobs.len(), jobs + 1, "one render makes every size");
+    assert!(ASKED.load(std::sync::atomic::Ordering::SeqCst), "the review render asks for the GPU");
     for r in &rec.renditions {
         let p = f.dir.media_path(id, &r.name, 0).unwrap();
         assert!(p.is_file(), "{} rendered", r.name);

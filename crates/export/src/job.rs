@@ -58,6 +58,12 @@
 //! * **Timers.** `Render` and `Encode` are wall times of work that now runs at the same time, so
 //!   their sum may exceed the export's wall time; `Wait` is the time the encoding side then spent
 //!   waiting for the render (large: render-bound; near zero: encode-bound).
+//!
+//! # Smaller copies
+//!
+//! [`ExportSettings::copies`] are further movies of the same frames at smaller sizes. The render
+//! threads scale each finished frame down ([`Shrink`]); the encoding thread then feeds every copy's
+//! own encoder and writer beside the main one. The sound is encoded once and written to each.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -73,6 +79,7 @@ use crate::audio_out::AudioOut;
 use crate::mxf_out::{MxfMux, MxfSetup};
 use crate::pipeline::Pipeline;
 use crate::settings::{AudioCodec, BitrateMode, HardwareEncoding};
+use crate::shrink::Shrink;
 use crate::{
     AudioEncoder, ColorSignal, EncodedPacket, EncoderFactory, EncoderFrame, ExportError, ExportSettings, Format, H264Pass, Out, PrepareAhead, Progress, Report,
     Result, Stage, VideoEncoder, audio_factories, export_range, frame_span, note_stage, take_hw_encode_decline, timed, video_factories,
@@ -103,32 +110,148 @@ pub(crate) fn overlap_batch(batch: i64, frame_bytes: u64, budget: u64) -> i64 {
     i64::try_from(fit.min(want)).unwrap_or(1).max(1)
 }
 
+/// A rendered picture, and the same picture at the size of each smaller copy.
+struct Picture {
+    main: Frame,
+    copies: Vec<Frame>,
+}
+
 /// A batch rendered while the previous one was being encoded.
 struct Ahead {
     /// First frame.
     first: i64,
-    frames: Vec<Frame>,
+    frames: Vec<Picture>,
+}
+
+/// One of [`ExportSettings::copies`] being written.
+struct CopyOut {
+    settings: ExportSettings,
+    w: u32,
+    h: u32,
+    shrink: Arc<Shrink>,
+    venc: Box<dyn VideoEncoder>,
+    /// Encoded video packets not written yet, as [`Exporter::queued`].
+    queued: Vec<EncodedPacket>,
+    movie: Option<Movie>,
+}
+
+impl CopyOut {
+    fn movie(&mut self) -> Result<&mut Movie> {
+        self.movie.as_mut().ok_or_else(no_writer)
+    }
+}
+
+/// An MP4 or MOV being written, and its tracks.
+struct Movie {
+    mux: Mp4Writer<Out>,
+    vt: usize,
+    at: Option<usize>,
+}
+
+fn no_writer() -> ExportError {
+    ExportError::Encode("internal: the container writer was not created".into())
+}
+
+impl Movie {
+    fn open(settings: &ExportSettings, brand: Brand, venc: &dyn VideoEncoder, audio: Option<&AudioOut>, aenc: Option<&dyn AudioEncoder>) -> Result<Self> {
+        let io = |e: filmcraft_isobmff::Error| ExportError::Io(e.to_string());
+        let file = Out::create(settings)?;
+        let mut opts = WriterOptions::new(brand);
+        opts.metadata = settings.metadata.udta();
+        let mut mux = Mp4Writer::new(file, opts).map_err(io)?;
+        let mut vcfg = TrackConfig::new(venc.sample_entry(), venc.timescale());
+        vcfg.media_start = venc.media_start();
+        let vt = mux.add_track(vcfg).map_err(io)?;
+        let at = match (audio, aenc) {
+            (None, _) => None,
+            (Some(a), Some(enc)) => {
+                let mut c = TrackConfig::new(enc.sample_entry(), a.sr);
+                c.media_start = Some(enc.priming() as i64);
+                Some(mux.add_track(c).map_err(io)?)
+            }
+            (Some(a), None) => {
+                let f = settings.audio.sample_format();
+                let pcm = PcmConfig {
+                    bits: f.bits() as _,
+                    float: f.is_float(),
+                    big_endian: false,
+                    signed: true,
+                    channels: a.channels as _,
+                    sample_rate: a.sr as f64,
+                };
+                Some(mux.add_track(TrackConfig::new(SampleEntry::pcm(pcm), a.sr)).map_err(io)?)
+            }
+        };
+        Ok(Movie { mux, vt, at })
+    }
+
+    fn write_video(&mut self, packets: Vec<EncodedPacket>) -> Result<()> {
+        for p in packets {
+            self.mux
+                .write_sample(self.vt, WriteSample { data: &p.data, duration: p.duration, composition_offset: p.composition_offset, is_sync: p.key })
+                .map_err(|e| ExportError::Io(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn write_audio(&mut self, data: &[u8], duration: u32) -> Result<()> {
+        let Some(at) = self.at else { return Ok(()) };
+        self.mux.write_sample(at, WriteSample { data, duration, composition_offset: 0, is_sync: true }).map_err(|e| ExportError::Io(e.to_string()))
+    }
+
+    /// Complete the file; returns its size.
+    fn finish(self, settings: &ExportSettings, brand: Brand) -> Result<u64> {
+        // Upload services and progressive players need the MP4 metadata before media.
+        // The muxer relocates data in bounded chunks and adjusts every sample offset.
+        let w = if brand == Brand::Mp4 { self.mux.finish_faststart() } else { self.mux.finish() }.map_err(|e| ExportError::Io(e.to_string()))?;
+        w.finish(settings)
+    }
+}
+
+/// What the render threads do with each finished frame before it is encoded: scale it down for the
+/// smaller copies, then each encoder's [`VideoEncoder::prepare_ahead`], on frames numbered from
+/// `f0` like [`EncoderFrame::index`].
+struct Afterwards {
+    f0: i64,
+    main: Option<PrepareAhead>,
+    copies: Vec<(u32, u32, Arc<Shrink>, Option<PrepareAhead>)>,
+}
+
+impl Afterwards {
+    fn run(&self, pipe: &Pipeline, fi: i64, main: Frame) -> Picture {
+        let index = u64::try_from(fi - self.f0).unwrap_or(u64::MAX);
+        let prepare = |p: Option<&PrepareAhead>, width: u32, height: u32, frame: &Frame| {
+            if let Some(p) = p {
+                p(&EncoderFrame { width, height, rgba: &frame.0, hdr: pipe.hdr_out.then_some(frame.1.as_slice()), index });
+            }
+        };
+        prepare(self.main.as_ref(), pipe.w, pipe.h, &main);
+        let copies = self
+            .copies
+            .iter()
+            .map(|(w, h, shrink, p)| {
+                let small = (shrink.run::<u8, 4>(&main.0), shrink.run::<f32, 3>(&main.1));
+                prepare(p.as_ref(), *w, *h, &small);
+                small
+            })
+            .collect();
+        Picture { main, copies }
+    }
 }
 
 /// Render frames `f..end` in parallel. `None` when a source was not ready for one of them (the
 /// pending flag, taken after every frame because it is per thread): the batch is incomplete and
 /// must be rendered again.
-/// `prepare` (the encoder's [`VideoEncoder::prepare_ahead`]) then works on each frame, numbered
-/// from `f0` like [`EncoderFrame::index`].
-fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider, prepare: Option<&PrepareAhead>, f0: i64) -> Option<Vec<Frame>> {
+fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider, then: &Afterwards) -> Option<Vec<Picture>> {
     let pending = AtomicBool::new(false);
-    let frames: Vec<Frame> = (f..end)
+    let frames: Vec<Picture> = (f..end)
         .into_par_iter()
         .map(|fi| {
             let frame = pipe.frame(fi, sources);
             if filmcraft_media::pending::take() {
                 pending.store(true, Ordering::Relaxed);
             }
-            if let Some(prepare) = prepare {
-                let index = u64::try_from(fi - f0).unwrap_or(u64::MAX);
-                prepare(&EncoderFrame { width: pipe.w, height: pipe.h, rgba: &frame.0, hdr: pipe.hdr_out.then_some(frame.1.as_slice()), index });
-            }
-            frame
+            then.run(pipe, fi, frame)
         })
         .collect();
     (!pending.load(Ordering::Relaxed)).then_some(frames)
@@ -182,13 +305,13 @@ pub struct Exporter {
     /// Encoded video packets not written yet (the current [`INTERLEAVE`] group).
     queued: Vec<EncodedPacket>,
     /// Created after the first group was encoded (encoders may finalise their codec config then).
-    mux: Option<Mp4Writer<Out>>,
-    /// MXF exports write through this instead of `mux`.
+    movie: Option<Movie>,
+    /// The same movie at smaller sizes.
+    copies: Vec<CopyOut>,
+    /// MXF exports write through this instead of `movie`.
     mxf: Option<MxfMux>,
     seq: ItemId,
     project: Arc<Project>,
-    vt: usize,
-    at: Option<usize>,
     t0: web_time::Instant,
 }
 
@@ -210,6 +333,37 @@ pub(crate) fn hdr_output(working_hdr: bool, sdr: bool, format: Format, hdr_avail
             Format::Hevc | Format::Av1 => hdr_available(format),
             _ => false,
         }
+}
+
+/// Set up the smaller copies of an export of `main` size.
+fn make_copies(settings: &ExportSettings, main: (u32, u32), rate: FrameRate) -> Result<Vec<CopyOut>> {
+    if !settings.copies.is_empty() && (settings.format.is_mxf() || settings.output_file.is_some() || !matches!(settings.h264_pass, H264Pass::Single)) {
+        return Err(ExportError::Unsupported("smaller copies are written with one-pass MP4 and MOV exports only".into()));
+    }
+    let mut out: Vec<CopyOut> = Vec::with_capacity(settings.copies.len());
+    for c in &settings.copies {
+        filmcraft_project::validate_frame_size(c.width, c.height).map_err(ExportError::Unsupported)?;
+        if c.width > main.0 || c.height > main.1 {
+            return Err(ExportError::Unsupported(format!("a {}×{} copy is larger than the {}×{} picture", c.width, c.height, main.0, main.1)));
+        }
+        if c.path == settings.path || out.iter().any(|o| o.settings.path == c.path) {
+            return Err(ExportError::Unsupported(format!("two sizes of the export have the same path: {}", c.path)));
+        }
+        let mut s = ExportSettings {
+            path: c.path.clone(),
+            frame_size: Some((c.width, c.height)),
+            bitrate_kbps: c.bitrate_kbps,
+            max_bitrate_kbps: None,
+            copies: Vec::new(),
+            ..settings.clone()
+        };
+        let r = s.resolve(c.width, c.height, rate, 48_000);
+        s.max_bitrate_kbps = Some(r.max_kbps);
+        let (venc, _) = make_venc(&s, c.width, c.height, rate)?;
+        let shrink = Arc::new(Shrink::new(main, (c.width, c.height)));
+        out.push(CopyOut { settings: s, w: c.width, h: c.height, shrink, venc, queued: Vec::new(), movie: None });
+    }
+    Ok(out)
 }
 
 fn make_venc(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate) -> Result<(Box<dyn VideoEncoder>, Option<String>)> {
@@ -319,6 +473,7 @@ impl Exporter {
             (Some(a), AudioCodec::Flac) => Some(Box::new(crate::FlacAudio::new(a.sr, a.channels as u32, &settings)?)),
             _ => None,
         };
+        let copies = make_copies(&settings, (pipe.w, pipe.h), pipe.rate)?;
         let measured = !settings.effects.loudness.enabled || audio.is_none();
         Ok(Self {
             pipe,
@@ -338,12 +493,11 @@ impl Exporter {
             first_pass: two_pass,
             warnings,
             queued: Vec::new(),
-            mux: None,
+            movie: None,
+            copies,
             mxf: None,
             seq,
             project: project.clone(),
-            vt: 0,
-            at: None,
             t0: web_time::Instant::now(),
             settings,
         })
@@ -394,7 +548,9 @@ impl Exporter {
     /// Frames in the next batch, bounded before Rayon can steal nested frame tasks.
     fn batch_len(&self) -> i64 {
         let batch = self.pipe.render_batch_limit(self.batch);
-        if self.overlapping() { overlap_batch(batch, frame_bytes(self.pipe.w, self.pipe.h, self.pipe.hdr_out), self.budget) } else { batch }
+        let hdr = self.pipe.hdr_out;
+        let bytes = self.copies.iter().fold(frame_bytes(self.pipe.w, self.pipe.h, hdr), |n, c| n.saturating_add(frame_bytes(c.w, c.h, hdr)));
+        if self.overlapping() { overlap_batch(batch, bytes, self.budget) } else { batch }
     }
 
     fn sample_at_frame(&self, f: i64, sr: u32) -> i64 {
@@ -408,38 +564,47 @@ impl Exporter {
                 None => Ok(()),
             };
         }
-        let (Some(at), Some(buf)) = (self.at, planar) else { return Ok(()) };
+        let Some(buf) = planar.filter(|_| self.audio.is_some()) else { return Ok(()) };
         let n = buf.first().map_or(0, Vec::len);
         if n == 0 {
             return Ok(());
         }
-        let mux = self.mux.as_mut().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
         match self.aenc.as_mut() {
             Some(a) => {
+                let duration = a.frame_size();
                 for au in a.encode(&buf)? {
-                    mux.write_sample(at, WriteSample { data: &au, duration: a.frame_size(), composition_offset: 0, is_sync: true })
-                        .map_err(|e| ExportError::Io(e.to_string()))?;
+                    self.write_sound(&au, duration)?;
                 }
+                Ok(())
             }
             None => {
                 // little-endian, like the track's `lpcm` / `sowt` description says
                 let mut pcm = Vec::new();
                 crate::pcm::encode(crate::pcm::PcmContainer::Wav, &crate::audio_out::interleave(&buf), self.settings.audio.sample_format(), &mut pcm);
-                mux.write_sample(at, WriteSample { data: &pcm, duration: n as u32, composition_offset: 0, is_sync: true })
-                    .map_err(|e| ExportError::Io(e.to_string()))?;
+                self.write_sound(&pcm, n as u32)
             }
+        }
+    }
+
+    /// One piece of encoded sound into the movie and each smaller copy.
+    fn write_sound(&mut self, data: &[u8], duration: u32) -> Result<()> {
+        self.movie.as_mut().ok_or_else(no_writer)?.write_audio(data, duration)?;
+        for c in &mut self.copies {
+            c.movie()?.write_audio(data, duration)?;
         }
         Ok(())
     }
 
-    fn write_video(&mut self, packets: Vec<EncodedPacket>) -> Result<()> {
+    /// Write the video packets queued so far.
+    fn write_video(&mut self) -> Result<()> {
+        let packets = std::mem::take(&mut self.queued);
         if let Some(m) = self.mxf.as_mut() {
             return m.write_video(packets);
         }
-        let mux = self.mux.as_mut().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
-        for p in packets {
-            mux.write_sample(self.vt, WriteSample { data: &p.data, duration: p.duration, composition_offset: p.composition_offset, is_sync: p.key })
-                .map_err(|e| ExportError::Io(e.to_string()))?;
+        self.movie.as_mut().ok_or_else(no_writer)?.write_video(packets)?;
+        for c in &mut self.copies {
+            let packets = std::mem::take(&mut c.queued);
+            c.movie()?.write_video(packets)?;
         }
         Ok(())
     }
@@ -463,34 +628,11 @@ impl Exporter {
             })?);
             return Ok(());
         }
-        let file = Out::create(&self.settings)?;
-        let mut opts = WriterOptions::new(self.brand);
-        opts.metadata = self.settings.metadata.udta();
-        let mut mux = Mp4Writer::new(file, opts).map_err(|e| ExportError::Io(e.to_string()))?;
-        let mut vcfg = TrackConfig::new(self.venc.sample_entry(), self.venc.timescale());
-        vcfg.media_start = self.venc.media_start();
-        self.vt = mux.add_track(vcfg).map_err(|e| ExportError::Io(e.to_string()))?;
-        self.at = match (&self.audio, &self.aenc) {
-            (None, _) => None,
-            (Some(a), Some(enc)) => {
-                let mut c = TrackConfig::new(enc.sample_entry(), a.sr);
-                c.media_start = Some(enc.priming() as i64);
-                Some(mux.add_track(c).map_err(|e| ExportError::Io(e.to_string()))?)
-            }
-            (Some(a), None) => {
-                let f = self.settings.audio.sample_format();
-                let pcm = PcmConfig {
-                    bits: f.bits() as _,
-                    float: f.is_float(),
-                    big_endian: false,
-                    signed: true,
-                    channels: a.channels as _,
-                    sample_rate: a.sr as f64,
-                };
-                Some(mux.add_track(TrackConfig::new(SampleEntry::pcm(pcm), a.sr)).map_err(|e| ExportError::Io(e.to_string()))?)
-            }
-        };
-        self.mux = Some(mux);
+        let (audio, aenc) = (self.audio.as_ref(), self.aenc.as_deref());
+        self.movie = Some(Movie::open(&self.settings, self.brand, self.venc.as_ref(), audio, aenc)?);
+        for c in &mut self.copies {
+            c.movie = Some(Movie::open(&c.settings, self.brand, c.venc.as_ref(), audio, aenc)?);
+        }
         Ok(())
     }
 
@@ -538,30 +680,40 @@ impl Exporter {
         if filmcraft_media::pending::take() {
             return Ok(Step::Pending);
         }
-        if self.mux.is_none() && self.mxf.is_none() {
+        if self.movie.is_none() && self.mxf.is_none() {
             self.open_mux()?;
         }
-        let mut tail = std::mem::take(&mut self.queued);
-        tail.extend(self.venc.flush()?);
-        self.write_video(tail)?;
+        self.queued.extend(self.venc.flush()?);
+        for c in &mut self.copies {
+            c.queued.extend(c.venc.flush()?);
+        }
+        self.write_video()?;
         self.write_audio(mixed)?;
-        if let (Some(at), Some(a)) = (self.at, self.aenc.as_mut()) {
-            let mux = self.mux.as_mut().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
-            for (au, duration) in a.flush_timed()? {
-                mux.write_sample(at, WriteSample { data: &au, duration, composition_offset: 0, is_sync: true }).map_err(|e| ExportError::Io(e.to_string()))?;
+        if self.movie.as_ref().is_some_and(|m| m.at.is_some())
+            && let Some(a) = self.aenc.as_mut()
+        {
+            let rest = a.flush_timed()?;
+            let entry = a.final_sample_entry();
+            for (au, duration) in rest {
+                self.write_sound(&au, duration)?;
             }
-            if let Some(entry) = a.final_sample_entry() {
-                mux.set_sample_entry(at, entry).map_err(|e| ExportError::Io(e.to_string()))?;
+            if let Some(entry) = entry {
+                for m in self.movie.iter_mut().chain(self.copies.iter_mut().filter_map(|c| c.movie.as_mut())) {
+                    if let Some(at) = m.at {
+                        m.mux.set_sample_entry(at, entry.clone()).map_err(|e| ExportError::Io(e.to_string()))?;
+                    }
+                }
             }
         }
         let (bytes, extra_files) = match self.mxf.take() {
             Some(m) => m.finish(&self.settings)?,
             None => {
-                let mux = self.mux.take().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
-                // Upload services and progressive players need the MP4 metadata before media.
-                // The muxer relocates data in bounded chunks and adjusts every sample offset.
-                let w = if self.brand == Brand::Mp4 { mux.finish_faststart() } else { mux.finish() }.map_err(|e| ExportError::Io(e.to_string()))?;
-                (w.finish(&self.settings)?, Vec::new())
+                let mut extra = Vec::with_capacity(self.copies.len());
+                for c in &mut self.copies {
+                    c.movie.take().ok_or_else(no_writer)?.finish(&c.settings, self.brand)?;
+                    extra.push(c.settings.path.clone());
+                }
+                (self.movie.take().ok_or_else(no_writer)?.finish(&self.settings, self.brand)?, extra)
             }
         };
         note_stage(Stage::Finish, finishing.elapsed());
@@ -585,14 +737,17 @@ impl Exporter {
 
     /// Encode (and mux) the batch starting at `self.next`, rendering the one after it meanwhile.
     fn step_batch(&mut self, sources: &dyn SourceProvider, progress: &Progress) -> Result<Step> {
-        let prepare = self.venc.prepare_ahead();
-        let f0 = self.f0;
+        let then = Afterwards {
+            f0: self.f0,
+            main: self.venc.prepare_ahead(),
+            copies: self.copies.iter().map(|c| (c.w, c.h, c.shrink.clone(), c.venc.prepare_ahead())).collect(),
+        };
         let (f, frames) = match self.ahead.take() {
             Some(a) if a.first == self.next => (a.first, a.frames),
             _ => {
                 let (f, end) = (self.next, self.next.saturating_add(self.batch_len()).min(self.f1));
                 let pipe = &self.pipe;
-                match timed(Stage::Render, || render_batch(pipe, f, end, sources, prepare.as_ref(), f0)) {
+                match timed(Stage::Render, || render_batch(pipe, f, end, sources, &then)) {
                     Some(frames) => (f, frames),
                     None => return Ok(Step::Pending),
                 }
@@ -616,11 +771,11 @@ impl Exporter {
             };
         };
         let pipe = self.pipe.clone();
-        let mut slot: Option<std::thread::Result<Option<Vec<Frame>>>> = None;
+        let mut slot: Option<std::thread::Result<Option<Vec<Picture>>>> = None;
         let mut encode_done: Option<web_time::Instant> = None;
         let encoded = rayon::in_place_scope(|s| {
             s.spawn(|_| {
-                slot = Some(catch_unwind(AssertUnwindSafe(|| timed(Stage::Render, || render_batch(&pipe, a, b, sources, prepare.as_ref(), f0)))));
+                slot = Some(catch_unwind(AssertUnwindSafe(|| timed(Stage::Render, || render_batch(&pipe, a, b, sources, &then)))));
             });
             let r = self.encode_batch(f, frames, sources);
             encode_done = Some(web_time::Instant::now());
@@ -649,11 +804,13 @@ impl Exporter {
 
     /// Encode the rendered frames `f..` (the analysis pass of a two-pass export only encodes), mux
     /// them with their audio, and drop each frame as soon as it is encoded.
-    fn encode_batch(&mut self, f: i64, frames: Vec<Frame>, sources: &dyn SourceProvider) -> Result<Encoded> {
+    fn encode_batch(&mut self, f: i64, frames: Vec<Picture>, sources: &dyn SourceProvider) -> Result<Encoded> {
         if self.first_pass {
             for (k, frame) in frames.into_iter().enumerate() {
-                timed(Stage::Encode, || self.encode(std::slice::from_ref(&frame), f + k as i64))?;
+                timed(Stage::Encode, || self.encode(&frame, f + k as i64))?;
             }
+            // the analysis pass writes nothing
+            self.queued.clear();
             return Ok(Encoded::Done);
         }
         let end = f.saturating_add(i64::try_from(frames.len()).unwrap_or(0));
@@ -677,15 +834,13 @@ impl Exporter {
         let mut mixed = mixed.into_iter();
         for (k, frame) in frames.into_iter().enumerate() {
             let fi = f + k as i64;
-            let packets = timed(Stage::Encode, || self.encode(std::slice::from_ref(&frame), fi))?;
-            self.queued.extend(packets);
+            timed(Stage::Encode, || self.encode(&frame, fi))?;
             if cuts.contains(&(fi + 1)) {
                 timed(Stage::Mux, || -> Result<()> {
-                    if self.mux.is_none() && self.mxf.is_none() {
+                    if self.movie.is_none() && self.mxf.is_none() {
                         self.open_mux()?;
                     }
-                    let packets = std::mem::take(&mut self.queued);
-                    self.write_video(packets)
+                    self.write_video()
                 })?;
                 let pcm = mixed.next().flatten();
                 timed(Stage::Audio, || self.write_audio(pcm))?;
@@ -694,19 +849,17 @@ impl Exporter {
         Ok(Encoded::Done)
     }
 
-    fn encode(&mut self, frames: &[(Vec<u8>, Vec<f32>)], f: i64) -> Result<Vec<EncodedPacket>> {
-        let mut packets = Vec::new();
-        for (k, (rgba, hdr)) in frames.iter().enumerate() {
-            let fr = EncoderFrame {
-                width: self.pipe.w,
-                height: self.pipe.h,
-                rgba,
-                hdr: self.pipe.hdr_out.then_some(hdr.as_slice()),
-                index: (f - self.f0) as u64 + k as u64,
-            };
-            packets.extend(self.venc.encode(&fr)?);
+    /// Encode frame `f` at every size; the packets wait in `queued`.
+    fn encode(&mut self, frame: &Picture, f: i64) -> Result<()> {
+        fn input(width: u32, height: u32, (rgba, floats): &Frame, hdr: bool, index: u64) -> EncoderFrame<'_> {
+            EncoderFrame { width, height, rgba, hdr: hdr.then_some(floats.as_slice()), index }
         }
-        Ok(packets)
+        let (hdr, index) = (self.pipe.hdr_out, (f - self.f0) as u64);
+        self.queued.extend(self.venc.encode(&input(self.pipe.w, self.pipe.h, &frame.main, hdr, index))?);
+        for (c, small) in self.copies.iter_mut().zip(&frame.copies) {
+            c.queued.extend(c.venc.encode(&input(c.w, c.h, small, hdr, index))?);
+        }
+        Ok(())
     }
 }
 

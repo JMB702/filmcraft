@@ -16,6 +16,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use filmcraft_export::{ExportSettings, Format, GpuRendering, HardwareEncoding, SizeCopy};
 use filmcraft_project::{HexColor, ItemId, Label, Marker, MarkerId, MarkerKind};
 use filmcraft_review::model::{Comment, CommentEvent, EventKind, Rendition, SHARE_FORMAT, ShareRecord, fold};
 pub use filmcraft_review::store::ReviewDir;
@@ -25,6 +26,7 @@ use filmcraft_time::{Tick, TimeRange};
 use serde_json::{Value, json};
 
 use crate::commands::{bad, bool_p, str_p, u64_p};
+use crate::export_tools::spawn_export;
 use crate::panels::Level;
 use crate::{EngineError, Event, Result, Session};
 
@@ -64,11 +66,10 @@ pub struct ReviewRuntime {
 
 struct PendingRender {
     share: String,
-    /// Renditions still to encode after the current one, in order.
-    queue: Vec<Rendition>,
-    current: Option<(Rendition, u64)>,
+    renditions: Vec<Rendition>,
+    /// The export that writes them all.
+    job: u64,
     sequence: ItemId,
-    range: TimeRange,
     /// A resubmit: the share as it will be once every file is rendered. Until then the link keeps
     /// showing the cut it has.
     next: Option<ShareRecord>,
@@ -85,8 +86,7 @@ fn dir(s: &Session, cmd: &str) -> Result<ReviewDir> {
     s.review.dir.clone().ok_or_else(|| bad(cmd, "review links are not available in this build"))
 }
 
-/// The renditions for a sequence of `w`×`h`, smallest first (the order they render in, so the
-/// link plays as soon as the lightest is done): `low` within 640×360 for a weak phone signal,
+/// The renditions for a sequence of `w`×`h`, smallest first: `low` within 640×360 for a weak phone signal,
 /// `small` within 960×540 for phones, `hd` within 1920×1080. Sizes the sequence is too small for
 /// are left out.
 pub fn renditions(w: u32, h: u32) -> Vec<Rendition> {
@@ -211,9 +211,7 @@ pub fn share(s: &mut Session, p: &Value) -> Result<Value> {
     let id = record.id.clone();
     d.ensure().map_err(|e| bad(CMD, format!("{}: {e}", d.root().display())))?;
     d.save_share(&record).map_err(|e| bad(CMD, format!("could not save the share: {e}")))?;
-    let mut pending = PendingRender { share: id.clone(), queue: record.renditions.clone(), current: None, sequence: seq, range, next: None };
-    let job = start_next(s, &d, &mut pending)?;
-    s.review.renders.push(pending);
+    let job = render(s, &d, &record, range, false)?;
     let server = launch(s, &d);
     let url = link(&d.config(), &record);
     s.events.push(Event::CopyText(url.clone()));
@@ -268,9 +266,7 @@ pub fn resubmit(s: &mut Session, p: &Value) -> Result<Value> {
         submitted_unix: Some(fresh.created_unix),
         ..fresh
     };
-    let mut pending = PendingRender { share: old.id.clone(), queue: next.renditions.clone(), current: None, sequence: seq, range, next: Some(next.clone()) };
-    let job = start_next(s, &d, &mut pending)?;
-    s.review.renders.push(pending);
+    let job = render(s, &d, &next, range, true)?;
     let server = launch(s, &d);
     let url = link(&d.config(), &next);
     s.events.push(Event::CopyText(url.clone()));
@@ -335,36 +331,53 @@ fn append(d: &ReviewDir, share: &str, kind: EventKind, comment: &str, author: &s
     d.append_event(share, &ev)
 }
 
-/// Start the next rendition's export. Returns its job id (None when none are left).
-fn start_next(s: &mut Session, d: &ReviewDir, r: &mut PendingRender) -> Result<Option<u64>> {
-    if r.queue.is_empty() {
-        r.current = None;
-        return Ok(None);
+/// Render every rendition of `share` in one export: the largest is rendered, on the GPU where it
+/// can be, and the smaller ones are scaled from the same frames. A `resubmit` goes on the link
+/// once it is done. Returns the job id.
+fn render(s: &mut Session, d: &ReviewDir, share: &ShareRecord, range: TimeRange, resubmit: bool) -> Result<u64> {
+    let mut sizes = Vec::with_capacity(share.renditions.len());
+    for r in &share.renditions {
+        let path = d.partial_media_path(&share.id, &r.name).ok_or_else(|| bad(CMD, "bad share id"))?;
+        let _ = std::fs::remove_file(&path);
+        sizes.push(SizeCopy { path: path_str(&path), width: r.width, height: r.height, bitrate_kbps: r.bitrate_kbps });
     }
-    let rend = r.queue.remove(0);
-    let partial = d.partial_media_path(&r.share, &rend.name).ok_or_else(|| bad(CMD, "bad share id"))?;
-    let _ = std::fs::remove_file(&partial);
-    let end = r.range.start.0.saturating_add(r.range.duration.0);
-    let v = s.execute(
-        "file.exportMedia",
-        json!({
-            "path": path_str(&partial),
-            "format": "h264",
-            "sequence": r.sequence.0,
-            "width": rend.width,
-            "height": rend.height,
-            "bitrateKbps": rend.bitrate_kbps,
-            "hardwareEncoding": "auto",
-            "audio": true,
-            "range": {"mode": "custom", "startTime": r.range.start.0, "endTime": end},
-        }),
-    )?;
-    let job = v.get("job").and_then(Value::as_u64).ok_or_else(|| bad(CMD, "the export did not start"))?;
-    r.current = Some((rend, job));
-    Ok(Some(job))
+    let main = sizes.pop().ok_or_else(|| bad(CMD, "nothing to render"))?;
+    let settings = ExportSettings {
+        format: Format::H264,
+        path: main.path,
+        frame_size: Some((main.width, main.height)),
+        bitrate_kbps: main.bitrate_kbps,
+        range: Some(range),
+        hardware_encoding: HardwareEncoding::Auto,
+        gpu_rendering: GpuRendering::Auto,
+        copies: sizes,
+        ..Default::default()
+    };
+    let sequence = ItemId(share.sequence);
+    let project = s.project.clone();
+    let (job, _) = spawn_export(s, project, sequence, settings, format!("Review {}", share.title), crate::JobKind::Export, false)?;
+    let next = resubmit.then(|| share.clone());
+    s.review.renders.push(PendingRender { share: share.id.clone(), renditions: share.renditions.clone(), job, sequence, next });
+    Ok(job)
 }
 
-/// Follow review renders: a finished rendition is moved into place and the next one starts.
+/// The files of a finished render take their names, and a resubmit goes on its link.
+fn finished(s: &mut Session, d: &ReviewDir, r: &PendingRender) -> std::io::Result<()> {
+    let revision = r.next.as_ref().map_or(0, |n| n.revision);
+    for rend in &r.renditions {
+        let (Some(from), Some(to)) = (d.partial_media_path(&r.share, &rend.name), d.media_path(&r.share, &rend.name, revision)) else {
+            return Err(std::io::Error::other("bad share id"));
+        };
+        std::fs::rename(&from, &to)?;
+        s.log.push(Level::Info, "review", format!("Review video ready ({} {}×{})", rend.name, rend.width, rend.height));
+    }
+    match &r.next {
+        Some(next) => publish(s, d, r, next),
+        None => Ok(()),
+    }
+}
+
+/// Follow review renders: when one is finished its files are moved into place.
 /// Called with the other background polls (cheap when nothing renders).
 pub fn poll(s: &mut Session) {
     if s.review.renders.is_empty() {
@@ -372,48 +385,32 @@ pub fn poll(s: &mut Session) {
     }
     let Some(d) = s.review.dir.clone() else { return };
     let mut renders = std::mem::take(&mut s.review.renders);
-    renders.retain_mut(|r| {
-        let Some((rend, job)) = r.current.clone() else { return false };
-        let Some(j) = s.jobs.iter().find(|j| j.id == job) else { return false };
+    renders.retain(|r| {
+        let Some(j) = s.jobs.iter().find(|j| j.id == r.job) else { return false };
         let result = j.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         match result {
-            None => true,
-            Some(Ok(_)) => {
-                let revision = r.next.as_ref().map_or(0, |n| n.revision);
-                let (Some(from), Some(to)) = (d.partial_media_path(&r.share, &rend.name), d.media_path(&r.share, &rend.name, revision)) else {
-                    return false;
-                };
-                if let Err(e) = std::fs::rename(&from, &to) {
-                    s.log.push(Level::Error, "review", format!("Review render {}: {e}", rend.name));
-                    return false;
+            None => return true,
+            Some(Ok(_)) => match finished(s, &d, r) {
+                Ok(()) => {
+                    let message = if r.next.is_some() { "The review link has the new cut" } else { "Review video ready" };
+                    s.events.push(Event::Toast { message: message.into(), error: false });
                 }
-                s.log.push(Level::Info, "review", format!("Review video ready ({} {}×{})", rend.name, rend.width, rend.height));
-                match start_next(s, &d, r) {
-                    Ok(Some(_)) => true,
-                    Ok(None) => {
-                        let next = r.next.take();
-                        match next.as_ref().map(|n| publish(s, &d, r, n)) {
-                            Some(Err(e)) => {
-                                s.log.push(Level::Error, "review", format!("The new cut could not be put on its review link: {e}"));
-                                s.events.push(Event::Toast { message: format!("Resubmit for Review failed: {e}"), error: true });
-                            }
-                            Some(Ok(())) => s.events.push(Event::Toast { message: "The review link has the new cut".into(), error: false }),
-                            None => s.events.push(Event::Toast { message: "Review video ready".into(), error: false }),
-                        }
-                        false
-                    }
-                    Err(e) => {
-                        s.log.push(Level::Error, "review", format!("Review render: {e}"));
-                        false
-                    }
+                Err(e) => {
+                    s.log.push(Level::Error, "review", format!("The review render could not be put on its link: {e}"));
+                    s.events.push(Event::Toast { message: format!("Review render failed: {e}"), error: true });
                 }
-            }
+            },
             Some(Err(e)) => {
-                s.log.push(Level::Error, "review", format!("Review render {} failed: {e}", rend.name));
+                for rend in &r.renditions {
+                    if let Some(p) = d.partial_media_path(&r.share, &rend.name) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+                s.log.push(Level::Error, "review", format!("Review render failed: {e}"));
                 s.events.push(Event::Toast { message: format!("Review render failed: {e}"), error: true });
-                false
             }
         }
+        false
     });
     renders.append(&mut s.review.renders);
     s.review.renders = renders;
