@@ -46,6 +46,22 @@ pub fn boot_script(boot: Boot) -> String {
     format!("import init from \"{}\"; init({{ module_or_path: \"{}\" }});", boot.glue, boot.module)
 }
 
+/// The page a pairing link opens in the phone's browser: one button that hands the code to the
+/// FilmCraft Review app. Opening the page uses nothing up, so a link preview can't spend the code.
+pub fn pairing(base: &str, code: &str) -> String {
+    let enc: String =
+        base.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
+    let css_v = version_tag(CSS.as_bytes());
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta name=\"color-scheme\" content=\"dark\">\n<meta name=\"robots\" content=\"noindex, nofollow\">\n<title>Pair this iPhone · Review</title>\n\
+         <link rel=\"stylesheet\" href=\"/assets/review.css?v={css_v}\">\n</head>\n<body class=\"pair\">\n<main>\n<h1>Pair this iPhone</h1>\n\
+         <p>Open this on the iPhone that has FilmCraft Review. The link works once.</p>\n\
+         <p><a class=\"pair-go\" href=\"filmcraftreview://pair?server={enc}&amp;code={}\">Open FilmCraft Review</a></p>\n</main>\n</body>\n</html>\n",
+        html_escape(code)
+    )
+}
+
 /// The page HTML.
 pub fn render(p: &PageInput) -> String {
     let s = p.share;
@@ -170,6 +186,7 @@ mod tests {
             revoked: false,
             revision: 0,
             submitted_unix: None,
+            message: String::new(),
         }
     }
 

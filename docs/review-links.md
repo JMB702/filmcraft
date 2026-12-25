@@ -21,7 +21,7 @@ FilmCraft app ── review.share ──► renders low/small/hd.mp4, writes sha
 ```
 
 - **The server is its own process** (the same executable, in its own process group). It keeps
-  taking comments after FilmCraft quits and exits by itself 15 minutes after the last live link
+  taking comments after FilmCraft quits and, unless a phone is paired, exits 15 minutes after the last live link
   ends. It only appends to `events.jsonl` and touches `Review/notify` (the app appends to the log
   too: what `review.markDone` and `review.resubmit` do to a comment); it never opens a project and
   never exposes or proxies the control channel.
@@ -56,6 +56,32 @@ render leaves the old cut. A page open meanwhile offers the new cut as a button,
 tapped. Each comment moves to where its marker is in the new cut (a `move` event), so notes follow
 trims when markers ripple; one whose marker is gone keeps its frame, inside the new length.
 
+## The phone app
+
+FilmCraft Review is an iPhone app of its own (a separate repository). A paired phone lists every
+live review, gets a notification when a cut is ready, downloads the video and drops the one it
+replaces.
+
+- **Pairing.** File ▸ Pair a Phone for Review… (`review.pairPhone`) copies a link that works once,
+  for a day. Opened on the phone it hands the app a code, which the server swaps for a key of the
+  phone's own. `review.phones` lists the phones; `review.removePhone` ends one at once.
+- **What it can ask for.** `/app/reviews` (the live reviews, their files and sizes, and which of
+  them is the current version), `/app/push` (where to send its notifications) and `/app/unpair`,
+  each with its key as a bearer token. Video and comments go through the share's own link.
+- **Versions.** Titles that differ only in a trailing `v<n>`, in one project, are versions of one
+  edit. The highest that is complete is `current`; phones keep only that one.
+- **Notifications.** The server looks at its folder every 3 seconds and announces each complete
+  cut once (a share id and its revision), however it got there, so a script that writes a share
+  itself works too: `share.json` has to come last, after the files. The text is the share's
+  `message`, or how many notes are done. A cut older than 12 hours is not announced, a failed
+  send is tried again after a minute, and a phone Apple no longer knows loses its address.
+- **Apple's key.** Notifications need an APNs key for the app's bundle id, in the Keychain item
+  `FilmCraft Review notifications key`: base64 of `{"keyId", "teamId", "topic", "p8"}`. Without it
+  the app works, but only finds new cuts when it is opened. The request goes out through the
+  system's `curl` (Apple wants HTTP/2), which gets the token on standard input.
+- **At home.** `/app/reviews` also gives the LAN address, so the phone downloads straight from
+  this machine after checking that `/healthz` names the same review folder.
+
 ## Files
 
 Under `<data dir>/Review/` (folders 0700, files 0600):
@@ -65,6 +91,8 @@ Under `<data dir>/Review/` (folders 0700, files 0600):
 | `config.json` | `port` (8787), `bind` (`lan` or `local`), `publicBaseUrl`, `expireDays` (30), `tailscaleSocket` |
 | `server.json`, `server.log` | the running server's pid and port; its log |
 | `notify` | rewritten by the server after each comment, watched by the app |
+| `phones.json`, `pairing.json` | the paired phones (keys only as SHA-256 hashes); the open pairing code |
+| `announced.json` | the last revision of each share the phones were told about |
 | `shares/<id>/share.json` | the share: token, project path, sequence id, frame rate, start timecode, range, expiry, revoked |
 | `shares/<id>/events.jsonl` | the comment log (append-only, fsync before the reply) |
 | `shares/<id>/applied.json` | ids of the events this machine's app has applied |
@@ -74,12 +102,15 @@ Under `<data dir>/Review/` (folders 0700, files 0600):
 
 | Command | Params | Does |
 |---|---|---|
-| `review.share` | `{"sequence"?, "range": "entire"\|"inOut", "expiresDays"?}` | render, start the server, return `{link, share, …}` and copy the link |
-| `review.resubmit` | `{"sequence"? \| "share"?, "range"?, "expiresDays"?}` | render again onto the link it has; comments stay. `review.list` shows the new `revision` once it is up |
+| `review.share` | `{"sequence"?, "range": "entire"\|"inOut", "expiresDays"?, "message"?}` | render, start the server, return `{link, share, …}` and copy the link |
+| `review.resubmit` | `{"sequence"? \| "share"?, "range"?, "expiresDays"?, "message"?}` | render again onto the link it has; comments stay. `review.list` shows the new `revision` once it is up |
 | `review.notes` | `{"sequence"? \| "share"? \| "project": true, "status": "all"\|"open"\|"done"}` | the notes and which are done, with the ids to mark them by |
 | `review.markDone` | `{"note" \| "notes" \| "marker" \| "markers", "sequence"?, "done": true, "by"?}` | mark notes done (`done: false`: not done); all ids are checked before any is marked |
 | `review.list` | `{"all": false}` | shares of the open project (`all`: every share) |
 | `review.revoke` | `{"share"}` | the link stops working at once |
+| `review.pairPhone` | `{}` | a one-time link that pairs the iPhone app; copies it |
+| `review.phones` | `{}` | the paired phones, when each was last seen, and whether it gets notifications |
+| `review.removePhone` | `{"phone"}` | the phone's key stops working at once |
 | `review.sync` | `{}` | apply waiting comments now (the app also does this by itself) |
 | `review.config` | `{"port", "bind", "publicBaseUrl", "expireDays"}` | settings; returns `linkBase` |
 | `review.funnel` | `{"socket"?, "use"?}` | Tailscale Funnel status and the steps still to do (read-only); `use: true` points links at the Funnel address |
@@ -133,6 +164,9 @@ neighbour, and has one-frame steps. See `crates/review/src/timing.rs`.
   (96, 16 per address; 64 live streams, 6 per address), and writes are rate limited per address.
 - A device secret, kept in the reviewer's browser, is stored only as a SHA-256 hash: only the
   device that wrote a comment can edit or delete it.
+- A paired phone can list every live review, so its key is worth more than one link: 256 bits,
+  stored here only as a SHA-256 hash and on the phone in its Keychain. The pairing code is 128 bits,
+  works once and ends after a day.
 - Strict headers: a CSP whose only inline script is the bootstrap line, allowed by its hash;
   `no-referrer`, `nosniff`, `DENY` framing, `noindex`.
 
@@ -217,7 +251,9 @@ run.
   timecode, tokens, the store, the comment fold, HTTP parsing (with a bit-flip fuzz), ranges, the
   server end to end (only a live token opens a share, a comment is on disk before the reply,
   hostile comments, rate limits, edit and delete by the writing device only, done and not done by
-  anyone with the link, a resubmitted cut with the old comments, one server per port).
+  anyone with the link, a resubmitted cut with the old comments, one server per port), pairing and
+  what only a paired phone may see, versions of one edit, and notifications (each cut once, retries,
+  the signed token) against a stand-in for Apple.
 - `cargo test -p filmcraft-engine review_tests`: a comment becomes one undoable marker at its exact
   tick; comments wait for their project; edits and deletes follow; hostile frames and missing
   sequences; notes marked done from the app or the page and their markers; a resubmit keeping the

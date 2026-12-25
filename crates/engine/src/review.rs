@@ -21,7 +21,7 @@ use filmcraft_project::{HexColor, ItemId, Label, Marker, MarkerId, MarkerKind};
 use filmcraft_review::model::{Comment, CommentEvent, EventKind, Rendition, SHARE_FORMAT, ShareRecord, fold};
 pub use filmcraft_review::store::ReviewDir;
 use filmcraft_review::store::{Bind, ReviewConfig, now_unix};
-use filmcraft_review::{text, timing, token};
+use filmcraft_review::{phone, text, timing, token};
 use filmcraft_time::{Tick, TimeRange};
 use serde_json::{Value, json};
 
@@ -176,6 +176,7 @@ fn plan(s: &Session, p: &Value, cmd: &str, seq: ItemId) -> Result<(ShareRecord, 
         revoked: false,
         revision: 0,
         submitted_unix: None,
+        message: str_p(p, "message").and_then(|m| text::clean(m, text::MAX_COMMENT, false)).unwrap_or_default(),
     };
     Ok((record, range))
 }
@@ -804,6 +805,39 @@ pub fn revoke(s: &mut Session, p: &Value) -> Result<Value> {
     d.save_share(&sh).map_err(|e| bad(cmd, e.to_string()))?;
     s.log.push(Level::Info, "review", format!("Revoked the review link of {}", sh.title));
     Ok(json!({"share": id, "revoked": true}))
+}
+
+/// `review.pairPhone`: a one-time link that pairs the FilmCraft Review phone app with this Mac.
+pub fn pair_phone(s: &mut Session, _: &Value) -> Result<Value> {
+    let cmd = "review.pairPhone";
+    let d = dir(s, cmd)?;
+    let code = phone::start_pairing(&d).map_err(|e| bad(cmd, e.to_string()))?;
+    let server = launch(s, &d);
+    let url = format!("{}/app/pair/{code}", link_base(&d.config()));
+    s.events.push(Event::CopyText(url.clone()));
+    s.events.push(Event::Toast { message: "Pairing link copied. Open it on the iPhone within a day; it works once.".into(), error: false });
+    Ok(json!({ "link": url, "expiresUnix": now_unix().saturating_add(phone::PAIR_SECONDS), "server": server, "copied": true }))
+}
+
+/// `review.phones`: the paired phones.
+pub fn phones(s: &mut Session, _: &Value) -> Result<Value> {
+    let d = dir(s, "review.phones")?;
+    let list: Vec<Value> = phone::phones(&d)
+        .into_iter()
+        .map(|p| json!({ "phone": p.id, "name": p.name, "pairedUnix": p.paired_unix, "seenUnix": p.seen_unix, "notifications": !p.push.is_empty() }))
+        .collect();
+    Ok(json!({ "phones": list }))
+}
+
+/// `review.removePhone`: the phone's key stops working at once.
+pub fn remove_phone(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "review.removePhone";
+    let d = dir(s, cmd)?;
+    let id = str_p(p, "phone").ok_or_else(|| bad(cmd, "need `phone` (see review.phones)"))?;
+    if !phone::remove(&d, id).map_err(|e| bad(cmd, e.to_string()))? {
+        return Err(bad(cmd, format!("no paired phone {id}")));
+    }
+    Ok(json!({ "phone": id, "removed": true }))
 }
 
 /// Check a public base URL: `http(s)://host[:port][/path]`, no credentials, query or fragment.

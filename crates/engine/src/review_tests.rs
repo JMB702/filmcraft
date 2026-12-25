@@ -61,6 +61,7 @@ fn share(f: &Fixture, id: &str, range_start: Tick) -> ShareRecord {
         revoked: false,
         revision: 0,
         submitted_unix: None,
+        message: String::new(),
     };
     f.dir.save_share(&r).unwrap();
     r

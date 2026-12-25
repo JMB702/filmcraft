@@ -59,6 +59,9 @@ pub struct ShareRecord {
     /// When the cut on the link was submitted (`None`: when the link was made).
     #[serde(default)]
     pub submitted_unix: Option<i64>,
+    /// What changed, in a sentence or two, for the notification on the reviewer's phone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
 }
 
 impl ShareRecord {
@@ -292,6 +295,7 @@ mod tests {
             revoked: false,
             revision: 0,
             submitted_unix: None,
+            message: String::new(),
         };
         assert!(s.is_live(99));
         assert!(!s.is_live(100));

@@ -299,3 +299,8 @@ html.wasm.side .feed { grid-area: feed; border-left: 1px solid var(--line); }
 html.wasm.side .composer { grid-area: composer; border-left: 1px solid var(--line); }
 /* the timecode is right beside it, under the picture; the comment box gets the room */
 html.wasm.low .top { display: none; }
+
+/* the pairing page */
+body.pair main { max-width: 26rem; margin: 20vh auto 0; padding: 0 1.5rem; text-align: center; }
+body.pair h1 { font-size: 1.5rem; }
+.pair-go { display: inline-block; margin-top: 1rem; padding: 0.9rem 1.6rem; border-radius: 12px; background: #2f6fed; color: #fff; font-weight: 600; text-decoration: none; }

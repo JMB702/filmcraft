@@ -4,6 +4,8 @@
 //! - `config.json`: port, bind, public base URL (written by the app).
 //! - `server.json`: the running server's pid and port (written by the server).
 //! - `notify`: rewritten by the server after every comment event; the app watches it.
+//! - `phones.json`, `pairing.json`, `announced.json`: the paired phone apps, the open pairing link
+//!   and the cuts already announced to them ([`crate::phone`]; secrets are stored as hashes).
 //! - `shares/<id>/share.json`: the [`ShareRecord`] (written by the app).
 //! - `shares/<id>/media/<rendition>.mp4`: the renders (`.partial.mp4` while encoding; `.r<n>.mp4`
 //!   for the n-th resubmission).
@@ -93,7 +95,7 @@ fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<T> {
+pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<T> {
     let b = read_capped(path, MAX_SMALL_FILE)?;
     serde_json::from_slice(&b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
 }
@@ -273,7 +275,7 @@ impl ReviewDir {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::{EventKind, SHARE_FORMAT};
 
@@ -299,6 +301,7 @@ mod tests {
             revoked: false,
             revision: 0,
             submitted_unix: None,
+            message: String::new(),
         }
     }
 

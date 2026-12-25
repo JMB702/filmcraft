@@ -48,6 +48,7 @@ fn start() -> Running {
         revoked: false,
         revision: 0,
         submitted_unix: None,
+        message: String::new(),
     };
     dir.save_share(&share).unwrap();
     std::fs::write(dir.media_path(&share.id, "small", 0).unwrap(), MEDIA).unwrap();
@@ -362,4 +363,30 @@ fn the_server_owns_its_port_once() {
     // no live share: the idle rule stops it
     t.join().unwrap().unwrap();
     assert!(state.stop.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_paired_phone_lists_the_reviews_and_nobody_else_does() {
+    let r = start();
+    std::fs::write(r.dir.media_path(&r.share.id, "hd", 0).unwrap(), MEDIA).unwrap();
+    assert_eq!(req(r.addr, "GET", "/app/reviews", &[], b"").status, 401);
+    assert_eq!(req(r.addr, "GET", "/app/reviews", &[("Authorization", &format!("Bearer {}", r.share.token))], b"").status, 401, "a link's token is not a key");
+    let code = crate::phone::start_pairing(&r.dir).unwrap();
+    let page = req(r.addr, "GET", &format!("/app/pair/{code}"), &[], b"");
+    assert!(page.status == 200 && page.text().contains(&code));
+    assert_eq!(req(r.addr, "GET", &format!("/app/pair/{OTHER}"), &[], b"").status, 404);
+    let pair = |code: &str| post_json(r.addr, "/app/pair", json!({ "code": code, "name": "Phone" }));
+    assert_eq!(pair(OTHER).status, 403);
+    let key = pair(&code).json()["key"].as_str().unwrap().to_string();
+    assert_eq!(pair(&code).status, 403, "the code works once");
+    let auth = format!("Bearer {key}");
+    let list = req(r.addr, "GET", "/app/reviews", &[("Authorization", &auth)], b"").json();
+    assert_eq!(list["reviews"][0]["token"], r.share.token.as_str());
+    assert_eq!(list["reviews"][0]["files"][1]["bytes"], MEDIA.len());
+    let push = |t: &str| req(r.addr, "POST", "/app/push", &[("Authorization", &auth)], json!({ "token": t }).to_string().as_bytes()).status;
+    assert_eq!(push("../../x"), 400);
+    assert_eq!(push(&"0A".repeat(32)), 200);
+    assert_eq!(crate::phone::phones(&r.dir)[0].push, "0a".repeat(32));
+    assert_eq!(req(r.addr, "POST", "/app/unpair", &[("Authorization", &auth)], b"{}").status, 200);
+    assert_eq!(req(r.addr, "GET", "/app/reviews", &[("Authorization", &auth)], b"").status, 401);
 }

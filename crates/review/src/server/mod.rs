@@ -3,6 +3,9 @@
 //! project and never talks to the app or its control channel. New comments are appended to the
 //! share's log (synced to disk) before they are acknowledged, then `notify` is rewritten for the
 //! app and live pages are told over server-sent events.
+//!
+//! `/app/…` is for the paired phone app ([`crate::phone`]): with its own key it lists every live
+//! share. A cut that is ready is announced to it ([`crate::push`]).
 
 pub mod http;
 pub mod page;
@@ -22,6 +25,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::model::{Comment, CommentEvent, EventKind, ShareInfo, ShareRecord, fold};
+use crate::phone;
+use crate::push;
 use crate::store::{Bind, ReviewDir, ServerInfo, now_unix};
 use crate::text::{self, MAX_COMMENT, MAX_NAME, is_hex};
 use crate::timing;
@@ -54,6 +59,9 @@ const IDLE: Duration = Duration::from_secs(15);
 const MAX_REQUESTS: usize = 500;
 /// Live-comment keep-alive interval.
 const SSE_PING: Duration = Duration::from_secs(20);
+
+/// How often the folder is checked for a cut to announce to the phones.
+const ANNOUNCE_EVERY: Duration = Duration::from_secs(3);
 
 /// How a server run behaves.
 #[derive(Clone, Debug)]
@@ -260,7 +268,8 @@ fn idle_watch(state: Arc<State>, addr: SocketAddr, idle: Duration) {
     let mut since = Instant::now();
     while !state.stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_secs(5).min(idle));
-        let live = state.dir.shares().iter().any(|s| s.is_live(now_unix()));
+        // a paired phone may look at any time, and is told about the next cut by this process
+        let live = !phone::phones(&state.dir).is_empty() || state.dir.shares().iter().any(|s| s.is_live(now_unix()));
         if live || state.conns.load(Ordering::Acquire) > 0 {
             since = Instant::now();
         } else if since.elapsed() >= idle {
@@ -269,6 +278,17 @@ fn idle_watch(state: Arc<State>, addr: SocketAddr, idle: Duration) {
             let wake = if addr.ip().is_unspecified() { SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()) } else { addr };
             let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
         }
+    }
+}
+
+/// Announce new cuts to the paired phones until the server stops.
+fn announce(state: &State) {
+    let mut a = push::Announcer::new(push::Apple::default());
+    while !state.stop.load(Ordering::Acquire) {
+        for e in a.tick(&state.dir) {
+            eprintln!("review server: notification: {e}");
+        }
+        std::thread::sleep(ANNOUNCE_EVERY);
     }
 }
 
@@ -348,6 +368,9 @@ fn route(req: &Request, w: &mut TcpStream, peer: SocketAddr, state: &State) -> i
     if let Some(name) = path.strip_prefix("/assets/") {
         return if get { asset(w, req, name) } else { not_found(w, req) };
     }
+    if let Some(sub) = path.strip_prefix("/app/") {
+        return app(w, req, peer, state, sub);
+    }
     let Some(rest) = path.strip_prefix("/r/") else { return not_found(w, req) };
     let (tok, sub) = rest.split_once('/').map(|(t, s)| (t, Some(s))).unwrap_or((rest, None));
     let Some(share) = state.share(tok) else { return not_found(w, req) };
@@ -380,6 +403,84 @@ fn route(req: &Request, w: &mut TcpStream, peer: SocketAddr, state: &State) -> i
         (_, Some("" | "info" | "comments" | "events")) => {
             http::respond(w, 405, "text/plain; charset=utf-8", &[], b"method not allowed\n", false, false)?;
             Ok(true)
+        }
+        _ => not_found(w, req),
+    }
+}
+
+/// The phone app's requests. Pairing needs the one-time code; everything else the phone's key.
+fn app(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &State, sub: &str) -> io::Result<bool> {
+    let get = req.method == "GET" || req.method == "HEAD";
+    let head = req.method == "HEAD";
+    if let Some(code) = sub.strip_prefix("pair/").filter(|_| get) {
+        if !phone::code_opens(&state.dir, code) {
+            return not_found(w, req);
+        }
+        let public = state.dir.config().public_base_url.trim().trim_end_matches('/').to_string();
+        let base = if public.is_empty() { format!("http://{}", req.header("host").unwrap_or("localhost")) } else { public };
+        let html = page::pairing(&base, code);
+        let h = [("Content-Security-Policy", http::CSP.to_string()), ("Cache-Control", "no-store".into())];
+        http::respond(w, 200, "text/html; charset=utf-8", &h, html.as_bytes(), head, false)?;
+        return Ok(true);
+    }
+    let body = || serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let failed = |e: io::Error| format!("The server could not save that: {e}");
+    if sub == "pair" && req.method == "POST" {
+        if let Some(k) = rate_limited(w, req, peer, &state.limiter)? {
+            return Ok(k);
+        }
+        let v = body();
+        let paired = {
+            let _g = lock(&state.write);
+            phone::pair(&state.dir, &text(&v, "code"), &text(&v, "name"))
+        };
+        return match paired {
+            Ok(Some(key)) => json_reply(w, 201, &json!({ "key": key }), false),
+            Ok(None) => error_reply(w, 403, "This pairing link was already used or has run out. Make a new one.", &[]),
+            Err(e) => error_reply(w, 500, &failed(e), &[]),
+        };
+    }
+    let key = req.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("");
+    let Some(p) = phone::phone_of(&state.dir, key) else {
+        return error_reply(w, 401, "This phone is not paired.", &[]);
+    };
+    match (req.method.as_str(), sub) {
+        ("GET" | "HEAD", "reviews") => {
+            {
+                let _g = lock(&state.write);
+                let _ = phone::seen(&state.dir, &p.id);
+            }
+            let mut v = phone::reviews_json(&state.dir);
+            let cfg = state.dir.config();
+            if cfg.bind == Bind::Lan
+                && let Some(ip) = lan_ipv4()
+            {
+                // at home the phone fetches the videos straight from this Mac; it checks the tag
+                // at /healthz before it sends that address a link's token
+                v["lan"] = json!({ "base": format!("http://{ip}:{}", cfg.port), "tag": folder_tag(&state.dir) });
+            }
+            json_reply(w, 200, &v, head)
+        }
+        ("POST", "push") => {
+            let v = body();
+            let sandbox = v.get("sandbox").and_then(Value::as_bool).unwrap_or(false);
+            let set = {
+                let _g = lock(&state.write);
+                phone::set_push(&state.dir, &p.id, &text(&v, "token"), sandbox)
+            };
+            match set {
+                Ok(true) => json_reply(w, 200, &json!({ "ok": true }), false),
+                Ok(false) => error_reply(w, 400, "Bad notification address.", &[]),
+                Err(e) => error_reply(w, 500, &failed(e), &[]),
+            }
+        }
+        ("POST", "unpair") => {
+            let _g = lock(&state.write);
+            match phone::remove(&state.dir, &p.id) {
+                Ok(_) => json_reply(w, 200, &json!({ "ok": true }), false),
+                Err(e) => error_reply(w, 500, &failed(e), &[]),
+            }
         }
         _ => not_found(w, req),
     }
@@ -862,6 +963,10 @@ pub fn run_main(dir: ReviewDir) -> i32 {
     }
     eprintln!("review server: serving {} on {}", dir.root().display(), bind_addr(cfg.bind, cfg.port));
     let state = State::new(dir.clone());
+    let st = Arc::clone(&state);
+    if let Err(e) = std::thread::Builder::new().name("review-announce".into()).spawn(move || announce(&st)) {
+        eprintln!("review server: no notifications: {e}");
+    }
     let r = serve(listener, state, Options::default());
     dir.clear_server_info(pid);
     match r {

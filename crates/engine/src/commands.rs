@@ -3431,7 +3431,7 @@ fn build() -> Vec<CommandSpec> {
             "Submit for Review…",
             ["File"],
             None,
-            r#"{"sequence":id?,"range":"entire|inOut"?,"expiresDays":u32?} (renders the sequence for phones, starts the review server, returns and copies the link)"#,
+            r#"{"sequence":id?,"range":"entire|inOut"?,"expiresDays":u32?,"message":str?} (renders the sequence for phones, starts the review server, returns and copies the link)"#,
             can_share_for_review,
             crate::review::share
         ),
@@ -3440,7 +3440,7 @@ fn build() -> Vec<CommandSpec> {
             "Resubmit for Review…",
             ["File"],
             None,
-            r#"{"sequence":id?|"share":str?,"range":"entire|inOut"?,"expiresDays":u32?} (renders an updated version onto the review link it already has; its comments, done or not, stay)"#,
+            r#"{"sequence":id?|"share":str?,"range":"entire|inOut"?,"expiresDays":u32?,"message":str?} (renders an updated version onto the review link it already has; its comments, done or not, stay)"#,
             can_share_for_review,
             crate::review::resubmit
         ),
@@ -3461,6 +3461,17 @@ fn build() -> Vec<CommandSpec> {
         ),
         query!("review.list", "List Review Links", r#"{"all":bool=false}"#, crate::review::list),
         cmd!("review.revoke", "Revoke Review Link", [], None, r#"{"share":str}"#, always, crate::review::revoke),
+        cmd!(
+            "review.pairPhone",
+            "Pair a Phone for Review…",
+            ["File"],
+            None,
+            "{} (a one-time link that pairs the FilmCraft Review iPhone app)",
+            always,
+            crate::review::pair_phone
+        ),
+        query!("review.phones", "List Paired Phones", "{}", crate::review::phones),
+        cmd!("review.removePhone", "Remove Paired Phone", [], None, r#"{"phone":str}"#, always, crate::review::remove_phone),
         cmd!("review.sync", "Apply Review Comments", [], None, "{} (adds the markers of comments that arrived for the open project)", always, |s, _| {
             crate::review::sync(s)
         }),

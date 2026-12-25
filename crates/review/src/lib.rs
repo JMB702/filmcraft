@@ -24,6 +24,10 @@ pub mod timing;
 pub mod token;
 
 #[cfg(feature = "server")]
+pub mod phone;
+#[cfg(feature = "server")]
+pub mod push;
+#[cfg(feature = "server")]
 pub mod server;
 #[cfg(feature = "server")]
 pub mod store;
