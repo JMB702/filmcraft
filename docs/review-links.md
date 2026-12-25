@@ -66,8 +66,8 @@ replaces.
   for a day. Opened on the phone it hands the app a code, which the server swaps for a key of the
   phone's own. `review.phones` lists the phones; `review.removePhone` ends one at once.
 - **What it can ask for.** `/app/reviews` (the live reviews, their files and sizes, and which of
-  them is the current version), `/app/push` (where to send its notifications) and `/app/unpair`,
-  each with its key as a bearer token. Video and comments go through the share's own link.
+  them is the current version), `/app/push` (where to send its notifications), `/app/unpair` and
+  `/app/feedback` (below), each with its key as a bearer token. Video and comments go through the share's own link.
 - **Versions.** Titles that differ only in a trailing `v<n>`, in one project, are versions of one
   edit. The highest that is complete is `current`; phones keep only that one.
 - **Notifications.** The server looks at its folder every 3 seconds and announces each complete
@@ -83,6 +83,24 @@ replaces.
   this machine. First it asks `/app/home/<phone id>/<nonce>` there: the answer is a hash over the
   phone's key hash and the nonce, so a machine on another network with the same address can't give
   it. The server never answers that question through the tunnel, so it can't be passed on either.
+
+### Feedback on the phone app
+
+The app has a flag at the edge of every screen, to report what is wrong with the app itself (notes on
+a cut are something else). `/app/feedback` takes those reports, lists them and lets the person answer,
+confirm or reopen one. The format and the rules are the feedback contract every app here shares
+(`references/contract.md` in the `feedback-system` skill); its checker runs against this server.
+
+- **Where they are.** `~/Library/Application Support/feedback/filmcraft-review/` on a Mac, a folder per
+  report with `report.json` and its picture, so the `feedback` command lists them beside other apps'.
+  Elsewhere, `feedback/filmcraft-review/` under the review folder. `FEEDBACK_HOME` overrides the first part.
+- **Who.** Only a paired phone. The key says which phone; the name typed in the app comes in
+  `X-Person`, percent-encoded. A phone can reply, confirm and reopen; claiming and finishing is done on this
+  machine, in the folder.
+- **Size.** A report may be 3.5 MB, for its picture. Every other request keeps the small limit, and
+  the key is checked before the body is read.
+- **Private.** Keys, emails and phone numbers are taken out of errors, routes and what the app adds by
+  itself. What the person typed stays as typed.
 
 ## Files
 

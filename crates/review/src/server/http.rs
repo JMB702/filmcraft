@@ -46,8 +46,8 @@ impl From<io::Error> for ReadError {
     }
 }
 
-/// Read one request. `max_body` caps `Content-Length` (bodies are only for comment posts).
-pub fn read_request(r: &mut impl BufRead, max_body: usize) -> Result<Request, ReadError> {
+/// Read one request's head: the request without its body, and how long the body says it is.
+pub fn read_head(r: &mut impl BufRead) -> Result<(Request, usize), ReadError> {
     let mut head = Vec::with_capacity(512);
     let mut lines: Vec<Vec<u8>> = Vec::new();
     loop {
@@ -120,19 +120,22 @@ pub fn read_request(r: &mut impl BufRead, max_body: usize) -> Result<Request, Re
     if lens.len() > 1 {
         return Err(ReadError::Bad("several Content-Length headers"));
     }
-    if let Some(v) = lens.first() {
-        if v.is_empty() || v.len() > 12 || !v.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ReadError::Bad("bad Content-Length"));
-        }
-        let n: usize = v.parse().map_err(|_| ReadError::Bad("bad Content-Length"))?;
-        if n > max_body {
-            return Err(ReadError::TooLarge);
-        }
-        let mut body = vec![0u8; n];
-        r.read_exact(&mut body).map_err(|_| ReadError::Bad("body cut short"))?;
-        req.body = body;
+    let Some(v) = lens.first() else { return Ok((req, 0)) };
+    if v.is_empty() || v.len() > 12 || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ReadError::Bad("bad Content-Length"));
     }
-    Ok(req)
+    let len = v.parse().map_err(|_| ReadError::Bad("bad Content-Length"))?;
+    Ok((req, len))
+}
+
+/// Read a body of `len` bytes, unless that is over `max`.
+pub fn read_body(r: &mut impl BufRead, len: usize, max: usize) -> Result<Vec<u8>, ReadError> {
+    if len > max {
+        return Err(ReadError::TooLarge);
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).map_err(|_| ReadError::Bad("body cut short"))?;
+    Ok(body)
 }
 
 /// The byte range a `Range` header asks for, against a file of `len` bytes.
@@ -218,9 +221,11 @@ pub fn reason(status: u16) -> &'static str {
         303 => "See Other",
         304 => "Not Modified",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Content Too Large",
         416 => "Range Not Satisfiable",
@@ -265,31 +270,28 @@ pub fn respond(w: &mut impl Write, status: u16, content_type: &str, extra: &[(&s
     w.flush()
 }
 
-/// `application/x-www-form-urlencoded` pairs (the no-script comment form). Bad escapes are kept
-/// as typed; invalid UTF-8 is replaced.
-pub fn form_pairs(body: &[u8]) -> Vec<(String, String)> {
-    fn decode(s: &[u8]) -> String {
-        let mut out = Vec::with_capacity(s.len());
-        let mut i = 0;
-        while i < s.len() {
-            match s[i] {
-                b'+' => out.push(b' '),
-                b'%' if i + 2 < s.len() => {
-                    let hex = |c: u8| (c as char).to_digit(16);
-                    match (hex(s[i + 1]), hex(s[i + 2])) {
-                        (Some(a), Some(b)) => {
-                            out.push((a * 16 + b) as u8);
-                            i += 2;
-                        }
-                        _ => out.push(b'%'),
-                    }
-                }
-                c => out.push(c),
+/// `s` with its `%xx` escapes decoded. Bad escapes are kept as typed; invalid UTF-8 is replaced.
+pub fn percent_decode(s: &str) -> String {
+    let s = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let hex = |at: usize| s.get(at).and_then(|&c| char::from(c).to_digit(16));
+        match (s[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(a), Some(b)) => {
+                out.push((a * 16 + b) as u8);
+                i += 2;
             }
-            i += 1;
+            (c, ..) => out.push(c),
         }
-        String::from_utf8_lossy(&out).into_owned()
+        i += 1;
     }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `application/x-www-form-urlencoded` pairs (the no-script comment form).
+pub fn form_pairs(body: &[u8]) -> Vec<(String, String)> {
+    let decode = |s: &[u8]| percent_decode(&String::from_utf8_lossy(s).replace('+', " "));
     body.split(|&c| c == b'&')
         .filter(|p| !p.is_empty())
         .take(16)
@@ -305,7 +307,10 @@ mod tests {
     use super::*;
 
     fn read(raw: &[u8]) -> Result<Request, ReadError> {
-        read_request(&mut io::BufReader::new(raw), 1024)
+        let mut r = io::BufReader::new(raw);
+        let (mut req, len) = read_head(&mut r)?;
+        req.body = read_body(&mut r, len, 1024)?;
+        Ok(req)
     }
 
     #[test]

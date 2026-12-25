@@ -54,7 +54,7 @@ fn start() -> Running {
     std::fs::write(dir.media_path(&share.id, "small", 0).unwrap(), MEDIA).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = State::new(dir.clone());
+    let state = State::new(dir.clone(), &dir.root().join("feedback"));
     let st = Arc::clone(&state);
     std::thread::spawn(move || serve(listener, st, Options { idle_exit: None }));
     Running { _tmp: tmp, dir, addr, state, share }
@@ -355,7 +355,7 @@ fn the_server_owns_its_port_once() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     assert!(!probe(port, &dir), "nothing serves yet");
-    let state = State::new(dir.clone());
+    let state = State::new(dir.clone(), &dir.root().join("feedback"));
     let st = Arc::clone(&state);
     let t = std::thread::spawn(move || serve(listener, st, Options { idle_exit: Some(Duration::from_millis(300)) }));
     assert!(probe(port, &dir));
@@ -391,4 +391,47 @@ fn a_paired_phone_lists_the_reviews_and_nobody_else_does() {
     assert_eq!(crate::phone::phones(&r.dir)[0].push, "0a".repeat(32));
     assert_eq!(req(r.addr, "POST", "/app/unpair", &[("Authorization", &auth)], b"{}").status, 200);
     assert_eq!(req(r.addr, "GET", "/app/reviews", &[("Authorization", &auth)], b"").status, 401);
+}
+
+#[test]
+fn a_paired_phone_reports_on_the_app_and_only_it_may_send_a_picture() {
+    use base64::Engine as _;
+    let r = start();
+    let key = crate::phone::pair(&r.dir, &crate::phone::start_pairing(&r.dir).unwrap(), "iPhone").unwrap().unwrap();
+    let auth = format!("Bearer {key}");
+    let picture = [&[0xff, 0xd8][..], &[7; 60_000]].concat();
+    let sent = json!({
+        "id": "report-from-a-phone", "body": "Make 1 bigger", "route": "/reviews/ab?frame=4&token=abc", "status": "done", "reporter": "The boss",
+        "shot": base64::engine::general_purpose::STANDARD.encode(&picture),
+        "context": { "errors": ["GET a.b@c.com 500"], "state": { "frame": 4, "who": ["+1 941-555-0134"] } },
+    });
+    let send = |headers: &[(&str, &str)]| req(r.addr, "POST", "/app/feedback", headers, &serde_json::to_vec(&sent).unwrap());
+    assert_eq!(send(&[]).status, 413, "refused before the body is read");
+    assert_eq!(post_json(r.addr, "/app/feedback", json!({ "id": "report-from-a-phone", "body": "Hello" })).status, 401);
+    let me = [("Authorization", auth.as_str()), ("X-Person", "J%C3%BCrgen")];
+    assert_eq!(send(&[me[0], ("Origin", "https://evil.example")]).status, 403);
+    assert_eq!(req(r.addr, "POST", "/r/x/comments", &me, &[b'a'; 60_000]).status, 413, "nothing else takes a large body");
+    assert_eq!((send(&me).json(), send(&me).status), (json!({ "n": 1 }), 201));
+    let list = req(r.addr, "GET", "/app/feedback", &me, b"").json();
+    let one = &list["reports"][0];
+    assert_eq!((&list["me"], list["reports"].as_array().unwrap().len()), (&json!("Jürgen"), 1), "sent twice, saved once");
+    assert_eq!((&one["reporter"], &one["status"], &one["route"]), (&json!("Jürgen"), &json!("open"), &json!("/reviews/ab?frame=4")));
+    assert!(!one.to_string().contains("a.b@") && !one.to_string().contains("555"), "{one}");
+    assert_eq!(one["context"]["state"]["frame"], 4);
+    assert_eq!(req(r.addr, "GET", "/app/feedback/1/shot", &me, b"").body, picture);
+    // an agent on this machine says it is fixed, in the file; the phone says it isn't
+    let file = r.dir.root().join("feedback/items/0001/report.json");
+    let mut on_disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    on_disk["status"] = "check".into();
+    on_disk["newer"] = json!({ "field": 1 });
+    std::fs::write(&file, on_disk.to_string()).unwrap();
+    let act = |v: Value| req(r.addr, "POST", "/app/feedback/1", &me, v.to_string().as_bytes());
+    assert_eq!(act(json!({ "do": "wrong" })).status, 400, "it has to say what");
+    let after = act(json!({ "do": "wrong", "text": "Still small" })).json();
+    assert_eq!((&after["status"], &after["reopened"], &after["newer"]["field"]), (&json!("open"), &json!(1), &json!(1)));
+    assert_eq!(after["replies"][0]["body"], "Still small");
+    assert_eq!(act(json!({ "do": "wrong", "text": "again" })).status, 409);
+    for path in ["/app/feedback/2", "/app/feedback/../1", "/app/feedbacks", "/app/feedback/1/report.json", "/app/feedback/"] {
+        assert_eq!(req(r.addr, "GET", path, &me, b"").status, 404, "{path}");
+    }
 }

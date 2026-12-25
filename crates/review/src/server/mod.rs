@@ -5,7 +5,8 @@
 //! app and live pages are told over server-sent events.
 //!
 //! `/app/…` is for the paired phone app ([`crate::phone`]): with its own key it lists every live
-//! share. A cut that is ready is announced to it ([`crate::push`]).
+//! share, and takes what is said about the app itself ([`crate::feedback`]). A cut that is ready is
+//! announced to it ([`crate::push`]).
 
 pub mod http;
 pub mod page;
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::feedback::{self, Reports};
 use crate::model::{Comment, CommentEvent, EventKind, ShareInfo, ShareRecord, fold};
 use crate::phone;
 use crate::push;
@@ -53,6 +55,8 @@ const MARK_BURST: f64 = 40.0;
 const MARK_REFILL: Duration = Duration::from_secs(1);
 /// Time to send one request's head and body.
 const REQUEST_TIME: Duration = Duration::from_secs(10);
+/// Time for a paired phone to send a report with its picture, over a slow connection.
+const REPORT_TIME: Duration = Duration::from_secs(60);
 /// Idle keep-alive connections are closed after this.
 const IDLE: Duration = Duration::from_secs(15);
 /// Requests on one connection.
@@ -108,6 +112,7 @@ impl Limiter {
 /// Shared server state.
 pub struct State {
     dir: ReviewDir,
+    reports: Reports,
     /// One writer of comment logs at a time (checks and appends are one step).
     write: Mutex<()>,
     /// Bumped after every event; live streams wait on it.
@@ -128,9 +133,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl State {
-    pub fn new(dir: ReviewDir) -> Arc<Self> {
+    /// `feedback`: the folder of the reports about the phone app.
+    pub fn new(dir: ReviewDir, feedback: &Path) -> Arc<Self> {
         Arc::new(Self {
             dir,
+            reports: Reports::new(feedback),
             write: Mutex::new(()),
             generation: Mutex::new(0),
             changed: Condvar::new(),
@@ -309,7 +316,17 @@ fn connection(stream: TcpStream, peer: SocketAddr, state: &State) {
             _ => break,
         }
         reader.get_mut().until = Instant::now() + REQUEST_TIME;
-        let req = match http::read_request(&mut reader, MAX_BODY) {
+        let read = http::read_head(&mut reader).and_then(|(mut req, len)| {
+            let mut max = MAX_BODY;
+            // only a paired phone may send a picture, and it is asked for its key before the picture is read
+            if len > max && req.method == "POST" && req.path == "/app/feedback" && paired(state, &req).is_some() {
+                max = feedback::MAX_BODY;
+                reader.get_mut().until = Instant::now() + REPORT_TIME;
+            }
+            req.body = http::read_body(&mut reader, len, max)?;
+            Ok(req)
+        });
+        let req = match read {
             Ok(r) => r,
             Err(ReadError::Closed) => break,
             Err(ReadError::Bad(m)) => {
@@ -448,10 +465,12 @@ fn app(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &State, sub: &
             None => not_found(w, req),
         };
     }
-    let key = req.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("");
-    let Some(p) = phone::phone_of(&state.dir, key) else {
+    let Some(p) = paired(state, req) else {
         return error_reply(w, 401, "This phone is not paired.", &[]);
     };
+    if let Some(rest) = sub.strip_prefix("feedback") {
+        return app_feedback(w, req, peer, state, &p, rest);
+    }
     match (req.method.as_str(), sub) {
         ("GET" | "HEAD", "reviews") => {
             {
@@ -494,6 +513,59 @@ fn app(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &State, sub: &
 }
 
 /// The glue's and the module's versioned URLs, when the wasm assets are built in.
+/// The paired phone a request's key belongs to.
+fn paired(state: &State, req: &Request) -> Option<phone::Phone> {
+    phone::phone_of(&state.dir, req.header("authorization")?.strip_prefix("Bearer ")?)
+}
+
+/// `/app/feedback…`: what the person with a paired phone says about the app.
+fn app_feedback(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &State, p: &phone::Phone, rest: &str) -> io::Result<bool> {
+    let head = req.method == "HEAD";
+    let own = |o: &str| o.split_once("://").is_some_and(|(_, host)| Some(host) == req.header("host"));
+    if req.method == "POST" && req.header("origin").is_some_and(|o| !own(o)) {
+        return error_reply(w, 403, "That came from another site.", &[]);
+    }
+    // the key says which phone it is; the app says whose
+    let who = req.header("x-person").and_then(|v| text::clean(&http::percent_decode(v), 80, true)).unwrap_or_else(|| p.name.clone());
+    let sent = || serde_json::from_slice::<Value>(&req.body).ok().filter(Value::is_object);
+    let (n, sub) = match rest.strip_prefix('/').map(|r| r.split_once('/').unwrap_or((r, ""))) {
+        None if rest.is_empty() => (None, ""),
+        Some((n, sub)) if n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()) => (n.parse::<u64>().ok(), sub),
+        _ => return not_found(w, req),
+    };
+    let missing = "There is no such report.";
+    match (req.method.as_str(), n, sub) {
+        ("GET" | "HEAD", None, "") if rest.is_empty() => json_reply(w, 200, &json!({ "me": who, "reports": state.reports.list() }), head),
+        ("POST", None, "") if rest.is_empty() => {
+            if let Some(k) = rate_limited(w, req, peer, &state.marks)? {
+                return Ok(k);
+            }
+            let Some(v) = sent() else { return error_reply(w, 400, "That could not be read.", &[]) };
+            match state.reports.submit(&v, &who) {
+                Ok(n) => json_reply(w, 201, &json!({ "n": n }), false),
+                Err(e) => error_reply(w, e.status, &e.message, &[]),
+            }
+        }
+        ("GET" | "HEAD", Some(n), "") => match state.reports.get(n) {
+            Some(r) => json_reply(w, 200, &r, head),
+            None => error_reply(w, 404, missing, &[]),
+        },
+        ("GET" | "HEAD", Some(n), "shot") => match state.reports.shot(n) {
+            Some((path, mime)) => send_file(w, req, &path, mime, "private, max-age=86400", head),
+            None => error_reply(w, 404, "That report has no picture.", &[]),
+        },
+        ("POST", Some(n), "") => {
+            let Some(v) = sent() else { return error_reply(w, 400, "That could not be read.", &[]) };
+            match state.reports.change(n, &v, &who) {
+                Ok(Some(r)) => json_reply(w, 200, &r, false),
+                Ok(None) => error_reply(w, 404, missing, &[]),
+                Err(e) => error_reply(w, e.status, &e.message, &[]),
+            }
+        }
+        _ => not_found(w, req),
+    }
+}
+
 fn glue_asset() -> Option<(String, String)> {
     let tag = |name: &str| web::WEB.iter().find(|(n, _)| *n == name).map(|(_, b)| page::version_tag(b));
     Some((format!("/assets/review_web.js?v={}", tag("review_web.js")?), format!("/assets/review_web_bg.wasm?v={}", tag("review_web_bg.wasm")?)))
@@ -969,7 +1041,7 @@ pub fn run_main(dir: ReviewDir) -> i32 {
         eprintln!("review server: {e}");
     }
     eprintln!("review server: serving {} on {}", dir.root().display(), bind_addr(cfg.bind, cfg.port));
-    let state = State::new(dir.clone());
+    let state = State::new(dir.clone(), &Reports::shared_dir(dir.root()));
     let st = Arc::clone(&state);
     if let Err(e) = std::thread::Builder::new().name("review-announce".into()).spawn(move || announce(&st)) {
         eprintln!("review server: no notifications: {e}");

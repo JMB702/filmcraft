@@ -122,7 +122,8 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     })
 }
 
-fn private_dir(p: &Path) -> io::Result<()> {
+/// Create the folder `p`, readable only by this user.
+pub(crate) fn private_dir(p: &Path) -> io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
