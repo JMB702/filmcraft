@@ -10,6 +10,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::folders::folders;
 use crate::model::{ShareRecord, fold};
 use crate::store::{ReviewDir, now_unix, read_json, write_atomic};
 use crate::{text, timing, token};
@@ -226,7 +227,9 @@ pub fn reviews(d: &ReviewDir) -> Vec<(ShareRecord, bool)> {
 
 /// `GET /app/reviews`: what the phone app lists.
 pub fn reviews_json(d: &ReviewDir) -> Value {
-    let list: Vec<Value> = reviews(d)
+    let all = reviews(d);
+    let mut folders = folders(d, &all.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>());
+    let list: Vec<Value> = all
         .into_iter()
         .map(|(s, current)| {
             let notes = fold(&d.read_events(&s.id).unwrap_or_default());
@@ -243,6 +246,7 @@ pub fn reviews_json(d: &ReviewDir) -> Value {
                 "id": s.id,
                 "token": s.token,
                 "title": s.title,
+                "folder": folders.remove(&s.id).unwrap_or_default(),
                 "edit": stem,
                 "version": version,
                 "current": current,

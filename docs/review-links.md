@@ -65,11 +65,16 @@ replaces.
 - **Pairing.** File ▸ Pair a Phone for Review… (`review.pairPhone`) copies a link that works once,
   for a day. Opened on the phone it hands the app a code, which the server swaps for a key of the
   phone's own. `review.phones` lists the phones; `review.removePhone` ends one at once.
-- **What it can ask for.** `/app/reviews` (the live reviews, their files and sizes, and which of
-  them is the current version), `/app/push` (where to send its notifications), `/app/unpair` and
+- **What it can ask for.** `/app/reviews` (the live reviews, their folders, files and sizes, and which
+  of them is the current version), `/app/push` (where to send its notifications), `/app/unpair` and
   `/app/feedback` (below), each with its key as a bearer token. Video and comments go through the share's own link.
 - **Versions.** Titles that differ only in a trailing `v<n>`, in one project, are versions of one
   edit. The highest that is complete is `current`; phones keep only that one.
+- **Folders.** The app shows reviews in folders, as deep as needed (`Car Thoughts/Day 05/Long Form`).
+  `folders.json` in the review folder maps a share id to its folder: `{"<share id>": "<name>/<name>"}`.
+  The agent or script that submits writes it, before `share.json`, holding a lock on `folders.lock`;
+  the server reads it for each `/app/reviews`. A cut that isn't in it goes where the newest filed
+  version of the same edit is, else it is listed outside the folders. A folder without reviews isn't shown.
 - **Notifications.** The server looks at its folder every 3 seconds and announces each complete
   cut once (a share id and its revision), however it got there, so a script that writes a share
   itself works too: `share.json` has to come last, after the files. The text is the share's

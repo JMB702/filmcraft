@@ -9,6 +9,7 @@
 //! - [`store`] (feature `server`): the files under `<data dir>/Review/` (shares, the append-only
 //!   comment log, the app's ledger of applied comments).
 //! - [`feedback`] (feature `server`): what is said about the phone app, sent from inside it.
+//! - [`folders`] (feature `server`): the folders the phone app shows the reviews in.
 //! - [`server`] (feature `server`): the HTTP server reviewers reach. It runs in its own process
 //!   (`filmcraft --review-server`) so comments are taken while FilmCraft is closed.
 //! - [`tunnel`] (feature `server`): read-only Tailscale Funnel status, for links that reach
@@ -26,6 +27,8 @@ pub mod token;
 
 #[cfg(feature = "server")]
 pub mod feedback;
+#[cfg(feature = "server")]
+pub mod folders;
 #[cfg(feature = "server")]
 pub mod phone;
 #[cfg(feature = "server")]
