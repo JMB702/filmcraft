@@ -383,6 +383,8 @@ fn a_paired_phone_lists_the_reviews_and_nobody_else_does() {
     let list = req(r.addr, "GET", "/app/reviews", &[("Authorization", &auth)], b"").json();
     assert_eq!(list["reviews"][0]["token"], r.share.token.as_str());
     assert_eq!(list["reviews"][0]["files"][1]["bytes"], MEDIA.len());
+    let id = crate::phone::phones(&r.dir)[0].id.clone();
+    assert_eq!(req(r.addr, "GET", &format!("/app/home/{id}/{OTHER}"), &[], b"").status, 404, "no proof through the tunnel");
     let push = |t: &str| req(r.addr, "POST", "/app/push", &[("Authorization", &auth)], json!({ "token": t }).to_string().as_bytes()).status;
     assert_eq!(push("../../x"), 400);
     assert_eq!(push(&"0A".repeat(32)), 200);

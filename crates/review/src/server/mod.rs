@@ -441,6 +441,13 @@ fn app(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &State, sub: &
             Err(e) => error_reply(w, 500, &failed(e), &[]),
         };
     }
+    if let Some((id, nonce)) = sub.strip_prefix("home/").and_then(|s| s.split_once('/')).filter(|_| get) {
+        // never through the tunnel (loopback): a machine posing as this Mac could pass the question on
+        return match phone::proof(&state.dir, id, nonce).filter(|_| !peer.ip().is_loopback()) {
+            Some(proof) => json_reply(w, 200, &json!({ "proof": proof }), head),
+            None => not_found(w, req),
+        };
+    }
     let key = req.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("");
     let Some(p) = phone::phone_of(&state.dir, key) else {
         return error_reply(w, 401, "This phone is not paired.", &[]);
@@ -456,9 +463,9 @@ fn app(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &State, sub: &
             if cfg.bind == Bind::Lan
                 && let Some(ip) = lan_ipv4()
             {
-                // at home the phone fetches the videos straight from this Mac; it checks the tag
-                // at /healthz before it sends that address a link's token
-                v["lan"] = json!({ "base": format!("http://{ip}:{}", cfg.port), "tag": folder_tag(&state.dir) });
+                // at home the phone fetches the videos straight from this Mac; it asks for the
+                // proof at /app/home before it sends that address a link's token
+                v["home"] = json!({ "base": format!("http://{ip}:{}", cfg.port), "phone": p.id });
             }
             json_reply(w, 200, &v, head)
         }

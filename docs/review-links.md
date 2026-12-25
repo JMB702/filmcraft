@@ -80,7 +80,9 @@ replaces.
   the app works, but only finds new cuts when it is opened. The request goes out through the
   system's `curl` (Apple wants HTTP/2), which gets the token on standard input.
 - **At home.** `/app/reviews` also gives the LAN address, so the phone downloads straight from
-  this machine after checking that `/healthz` names the same review folder.
+  this machine. First it asks `/app/home/<phone id>/<nonce>` there: the answer is a hash over the
+  phone's key hash and the nonce, so a machine on another network with the same address can't give
+  it. The server never answers that question through the tunnel, so it can't be passed on either.
 
 ## Files
 
@@ -92,6 +94,7 @@ Under `<data dir>/Review/` (folders 0700, files 0600):
 | `server.json`, `server.log` | the running server's pid and port; its log |
 | `notify` | rewritten by the server after each comment, watched by the app |
 | `phones.json`, `pairing.json` | the paired phones (keys only as SHA-256 hashes); the open pairing code |
+| `phones.lock` | held while FilmCraft or the server changes the two files above |
 | `announced.json` | the last revision of each share the phones were told about |
 | `shares/<id>/share.json` | the share: token, project path, sequence id, frame rate, start timecode, range, expiry, revoked |
 | `shares/<id>/events.jsonl` | the comment log (append-only, fsync before the reply) |

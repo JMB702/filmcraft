@@ -58,6 +58,15 @@ pub fn phones(d: &ReviewDir) -> Vec<Phone> {
     read_json(&d.root().join("phones.json")).unwrap_or_default()
 }
 
+/// Hold the lock on the phone files. The server and FilmCraft are separate processes and both rewrite
+/// them: without it, a phone removed in one could come back with the other's write.
+fn lock(d: &ReviewDir) -> io::Result<std::fs::File> {
+    d.ensure()?;
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(d.root().join("phones.lock"))?;
+    f.lock()?;
+    Ok(f)
+}
+
 fn save_phones(d: &ReviewDir, v: &[Phone]) -> io::Result<()> {
     save(d, "phones.json", &v)
 }
@@ -78,6 +87,7 @@ pub fn code_opens(d: &ReviewDir, code: &str) -> bool {
 
 /// Trade a pairing code for a new phone's key. The code works once. `Ok(None)`: not the open code.
 pub fn pair(d: &ReviewDir, code: &str, name: &str) -> io::Result<Option<String>> {
+    let _lock = lock(d)?;
     if !code_opens(d, code) {
         return Ok(None);
     }
@@ -107,7 +117,16 @@ pub fn phone_of(d: &ReviewDir, key: &str) -> Option<Phone> {
     phones(d).into_iter().fold(None, |found, p| if token::same_secret(&p.key_hash, &h) { Some(p) } else { found })
 }
 
+/// This server's answer to a phone's challenge: only a server that knows the phone's key hash can
+/// give it, so the phone can tell this Mac from another machine at the same address.
+pub fn proof(d: &ReviewDir, id: &str, nonce: &str) -> Option<String> {
+    let hex = nonce.len() == token::DEVICE_HEX && nonce.bytes().all(|b| b.is_ascii_hexdigit());
+    let p = phones(d).into_iter().find(|p| hex && p.id == id)?;
+    token::device_hash(&format!("{}{nonce}", p.key_hash))
+}
+
 fn change(d: &ReviewDir, id: &str, f: impl FnOnce(&mut Phone)) -> io::Result<()> {
+    let _lock = lock(d)?;
     let mut v = phones(d);
     let Some(p) = v.iter_mut().find(|p| p.id == id) else { return Ok(()) };
     let was = p.clone();
@@ -131,6 +150,7 @@ pub fn set_push(d: &ReviewDir, id: &str, push: &str, sandbox: bool) -> io::Resul
         return Ok(false);
     }
     let push = push.to_ascii_lowercase();
+    let _lock = lock(d)?;
     let mut v = phones(d);
     for p in &mut v {
         if p.id == id {
@@ -155,6 +175,7 @@ pub fn drop_push(d: &ReviewDir, id: &str, push: &str) -> io::Result<()> {
 
 /// Unpair a phone. `false`: no such phone.
 pub fn remove(d: &ReviewDir, id: &str) -> io::Result<bool> {
+    let _lock = lock(d)?;
     let mut v = phones(d);
     let n = v.len();
     v.retain(|p| p.id != id);
@@ -285,6 +306,45 @@ mod tests {
         assert!(!disk.contains(&key), "only the key's hash is stored");
         assert!(remove(&d, &p.id).unwrap());
         assert!(phone_of(&d, &key).is_none());
+    }
+
+    #[test]
+    fn writers_in_turn_never_bring_a_removed_phone_back() {
+        let t = tempfile::tempdir().unwrap();
+        let d = ReviewDir::new(t.path());
+        for _ in 0..20 {
+            let [a, b] = [(); 2].map(|()| {
+                let key = pair(&d, &start_pairing(&d).unwrap(), "Phone").unwrap().unwrap();
+                phone_of(&d, &key).unwrap().id
+            });
+            std::thread::scope(|s| {
+                s.spawn(|| (0..20).for_each(|i| assert!(set_push(&d, &a, &format!("{i:064x}"), false).unwrap())));
+                s.spawn(|| assert!(remove(&d, &b).unwrap()));
+            });
+            assert!(phones(&d).iter().all(|p| p.id != b));
+            assert!(remove(&d, &a).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_proof_needs_the_phones_key() {
+        // the same key and nonce as in the phone app's test
+        let t = tempfile::tempdir().unwrap();
+        let d = ReviewDir::new(t.path());
+        let (key, nonce) = ("ab".repeat(32), "0c".repeat(16));
+        let phone = |id: &str, key: &str| Phone {
+            id: id.into(),
+            name: "Phone".into(),
+            key_hash: token::device_hash(key).unwrap(),
+            paired_unix: 0,
+            seen_unix: 0,
+            push: String::new(),
+            sandbox: false,
+        };
+        save_phones(&d, &[phone("a1", &key), phone("b2", &"cd".repeat(32))]).unwrap();
+        assert_eq!(proof(&d, "a1", &nonce).unwrap(), "ae8aac5e96f85a580b2f2245eb26c1395d7c49f159374d539c472d7679deb784");
+        assert_ne!(proof(&d, "b2", &nonce), proof(&d, "a1", &nonce));
+        assert!(proof(&d, "c3", &nonce).is_none() && proof(&d, "a1", "0c").is_none());
     }
 
     #[test]
