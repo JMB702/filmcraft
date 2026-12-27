@@ -434,4 +434,11 @@ fn a_paired_phone_reports_on_the_app_and_only_it_may_send_a_picture() {
     for path in ["/app/feedback/2", "/app/feedback/../1", "/app/feedbacks", "/app/feedback/1/report.json", "/app/feedback/"] {
         assert_eq!(req(r.addr, "GET", path, &me, b"").status, 404, "{path}");
     }
+    // deleted for good, picture too, and its number is never used again
+    let delete = |headers: &[(&str, &str)]| req(r.addr, "DELETE", "/app/feedback/1", headers, b"").status;
+    assert_eq!((delete(&[]), delete(&[me[0], ("Origin", "https://evil.example")])), (401, 403));
+    assert_eq!((delete(&me), delete(&me)), (200, 404));
+    assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "only the number is kept");
+    assert_eq!(req(r.addr, "GET", "/app/feedback", &me, b"").json()["reports"], json!([]));
+    assert_eq!(send(&me).json(), json!({ "n": 2 }));
 }

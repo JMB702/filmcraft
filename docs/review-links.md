@@ -100,8 +100,8 @@ confirm or reopen one. The format and the rules are the feedback contract every 
   report with `report.json` and its picture, so the `feedback` command lists them beside other apps'.
   Elsewhere, `feedback/filmcraft-review/` under the review folder. `FEEDBACK_HOME` overrides the first part.
 - **Who.** Only a paired phone. The key says which phone; the name typed in the app comes in
-  `X-Person`, percent-encoded. A phone can reply, confirm and reopen; claiming and finishing is done on this
-  machine, in the folder.
+  `X-Person`, percent-encoded. A phone can reply, confirm, reopen and delete; claiming and finishing is done on
+  this machine, in the folder. Deleting removes the words and the picture and keeps the number taken.
 - **Size.** A report may be 3.5 MB, for its picture. Every other request keeps the small limit, and
   the key is checked before the body is read.
 - **Private.** Keys, emails and phone numbers are taken out of errors, routes and what the app adds by

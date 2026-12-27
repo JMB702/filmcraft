@@ -522,7 +522,7 @@ fn paired(state: &State, req: &Request) -> Option<phone::Phone> {
 fn app_feedback(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &State, p: &phone::Phone, rest: &str) -> io::Result<bool> {
     let head = req.method == "HEAD";
     let own = |o: &str| o.split_once("://").is_some_and(|(_, host)| Some(host) == req.header("host"));
-    if req.method == "POST" && req.header("origin").is_some_and(|o| !own(o)) {
+    if matches!(req.method.as_str(), "POST" | "DELETE") && req.header("origin").is_some_and(|o| !own(o)) {
         return error_reply(w, 403, "That came from another site.", &[]);
     }
     // the key says which phone it is; the app says whose
@@ -562,6 +562,11 @@ fn app_feedback(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &Stat
                 Err(e) => error_reply(w, e.status, &e.message, &[]),
             }
         }
+        ("DELETE", Some(n), "") => match state.reports.delete(n) {
+            Ok(true) => json_reply(w, 200, &json!({ "deleted": n }), false),
+            Ok(false) => error_reply(w, 404, missing, &[]),
+            Err(e) => error_reply(w, e.status, &e.message, &[]),
+        },
         _ => not_found(w, req),
     }
 }

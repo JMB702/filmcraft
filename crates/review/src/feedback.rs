@@ -384,4 +384,22 @@ impl Reports {
         Self::write(&self.folder(n), &r)?;
         Ok(Some(shown(r)))
     }
+
+    /// Delete a report and its picture. What stays says only that the number is taken, so it never
+    /// means another report. `Ok(false)`: no such report.
+    pub fn delete(&self, n: u64) -> Result<bool, Refused> {
+        if self.read(n).is_none() {
+            return Ok(false);
+        }
+        let _lock = self.lock(n)?;
+        if self.read(n).is_none() {
+            return Ok(false);
+        }
+        while let Some((picture, _)) = self.shot(n) {
+            std::fs::remove_file(picture)?;
+        }
+        let gone = Report::from_iter([("n".into(), n.into()), ("gone".into(), true.into())]);
+        Self::write(&self.folder(n), &gone)?;
+        Ok(true)
+    }
 }
