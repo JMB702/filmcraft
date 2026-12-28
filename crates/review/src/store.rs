@@ -4,8 +4,8 @@
 //! - `config.json`: port, bind, public base URL (written by the app).
 //! - `server.json`: the running server's pid and port (written by the server).
 //! - `notify`: rewritten by the server after every comment event; the app watches it.
-//! - `phones.json`, `pairing.json`, `announced.json`: the paired phone apps, the open pairing link
-//!   and the cuts already announced to them ([`crate::phone`]; secrets are stored as hashes).
+//! - `phones.json`, `pairing.json`, `announced.json`, `commented.json`: the paired phone apps, the
+//!   open pairing link, and the cuts and comments already announced to them ([`crate::phone`]; secrets are stored as hashes).
 //! - `folders.json`: the folder each share is in on the phone ([`crate::folders`]; written by whoever
 //!   submits, read by the server).
 //! - `shares/<id>/share.json`: the [`ShareRecord`] (written by the app).

@@ -1,4 +1,5 @@
-//! Notifications to the paired phones when a cut is ready to watch.
+//! Notifications to the paired phones when a cut is ready to watch, and when someone else first
+//! comments on it.
 //!
 //! The server looks at its folder every few seconds, so a cut is announced however it got there
 //! (File ▸ Submit for Review…, `review.share`, or a script that writes the share itself). Apple's
@@ -6,7 +7,7 @@
 //! sent with the system's `curl`, which gets it on standard input, never in its arguments. The
 //! signing key comes from this Mac's Keychain and is never written to disk.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use p256::pkcs8::DecodePrivateKey;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::model::{ShareRecord, fold};
+use crate::model::{Comment, ShareRecord, fold};
 use crate::phone::{self, Phone};
 use crate::store::{ReviewDir, now_unix};
 
@@ -213,17 +214,55 @@ pub fn payload(d: &ReviewDir, s: &ShareRecord) -> Value {
     })
 }
 
-/// Tells the phones about each cut once.
+/// The full name of the person whose Mac this is; empty: not known.
+#[cfg(target_os = "macos")]
+pub fn owner() -> String {
+    let out = Command::new("/usr/bin/id").arg("-F").stdin(Stdio::null()).stderr(Stdio::null()).output();
+    out.ok().and_then(|o| String::from_utf8(o.stdout).ok()).unwrap_or_default().trim().to_string()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn owner() -> String {
+    String::new()
+}
+
+/// Whether a comment signed `author` is the owner's own: their full or first name. The phones are
+/// the owner's, and what they wrote themselves (there or in a browser) is not news to them.
+fn own(author: &str, owner: &str) -> bool {
+    let (a, o) = (author.trim().to_lowercase(), owner.trim().to_lowercase());
+    !o.is_empty() && (a == o || o.split_whitespace().next() == Some(a.as_str()))
+}
+
+/// The first standing comment on a share that somebody else wrote since `after`.
+fn first_comment(d: &ReviewDir, id: &str, owner: &str, after: i64) -> Option<Comment> {
+    let all = fold(&d.read_events(id).unwrap_or_default());
+    all.into_iter().filter(|c| c.at_unix > after && !own(&c.author, owner)).min_by_key(|c| c.at_unix)
+}
+
+/// The notification for the first comment on a share. It doesn't wake the app: there is nothing to fetch.
+fn comment_payload(s: &ShareRecord, c: &Comment) -> Value {
+    let body: String = format!("{} commented: {}", c.author, c.text).chars().take(MAX_BODY).collect();
+    json!({
+        "aps": { "alert": { "title": s.title, "body": body }, "sound": "default", "thread-id": phone::lineage(&s.title).0 },
+        "review": s.id,
+        "revision": s.revision,
+    })
+}
+
+/// Tells the phones about each cut once, and once about the comments on each share.
 pub struct Announcer<S> {
     service: S,
-    /// Phones a cut has reached while another phone is still to be tried again.
+    owner: String,
+    /// Which phones each notification (its collapse id, the revision) has reached: none gets it twice
+    /// while another phone is tried again, or when the lists on disk can't be written.
     reached: HashSet<(String, u32, String)>,
     wait_until: Option<Instant>,
 }
 
 impl<S: Service> Announcer<S> {
-    pub fn new(service: S) -> Self {
-        Self { service, reached: HashSet::new(), wait_until: None }
+    /// `owner`: whose phones these are ([`owner`]); their own comments are not announced.
+    pub fn new(service: S, owner: String) -> Self {
+        Self { service, owner, reached: HashSet::new(), wait_until: None }
     }
 
     /// Announce what is new in the folder. Returns the failures worth logging.
@@ -233,65 +272,96 @@ impl<S: Service> Announcer<S> {
         }
         self.wait_until = None;
         let ready: Vec<ShareRecord> = phone::reviews(d).into_iter().map(|(s, _)| s).collect();
-        let before = phone::announced(d);
-        let Some(old) = before else {
+        let mut failed = Vec::new();
+        self.cuts(d, &ready, &mut failed);
+        self.comments(d, &ready, &mut failed);
+        failed
+    }
+
+    fn cuts(&mut self, d: &ReviewDir, ready: &[ShareRecord], failed: &mut Vec<String>) {
+        let Some(old) = phone::announced(d) else {
             // the first run on this Mac: what is there now is not news
             let all: BTreeMap<String, u32> = ready.iter().map(|s| (s.id.clone(), s.revision)).collect();
-            return phone::save_announced(d, &all).err().map(|e| e.to_string()).into_iter().collect();
+            failed.extend(phone::save_announced(d, &all).err().map(|e| e.to_string()));
+            return;
         };
         let mut now: BTreeMap<String, u32> = old.clone();
         // forget links that are gone; one still rendering keeps its place
         now.retain(|id, _| d.share_dir(id).is_some_and(|p| p.is_dir()));
-        let mut failed = Vec::new();
         for s in ready.iter().rev().filter(|s| old.get(&s.id).is_none_or(|r| *r < s.revision)) {
-            let phones: Vec<Phone> = phone::phones(d).into_iter().filter(|p| !p.push.is_empty()).collect();
             let fresh = now_unix() - s.submitted() < NEWS_SECONDS;
-            let mut settled = true;
-            if fresh && !phones.is_empty() {
-                if !self.service.ready() {
-                    failed.push(format!("{}: no notification sent, there is no “{KEYCHAIN_ITEM}” in the Keychain", s.title));
-                } else {
-                    let body = payload(d, s);
-                    for p in phones {
-                        let mark = (s.id.clone(), s.revision, p.id.clone());
-                        if self.reached.contains(&mark) {
-                            continue;
-                        }
-                        match self.service.send(&p, &s.id, &body) {
-                            Sent::Ok => {
-                                self.reached.insert(mark);
-                            }
-                            Sent::Gone => {
-                                let _ = phone::drop_push(d, &p.id, &p.push);
-                                failed.push(format!("{}: {} no longer takes notifications", s.title, p.name));
-                            }
-                            Sent::Failed(e) => {
-                                failed.push(format!("{}: {}: {e}", s.title, p.name));
-                                self.wait_until = Some(Instant::now() + RETRY);
-                                settled = false;
-                            }
-                        }
-                    }
+            if !fresh || self.tell(d, s, &s.id, || payload(d, s), failed) {
+                now.insert(s.id.clone(), s.revision);
+            }
+        }
+        if now != old {
+            failed.extend(phone::save_announced(d, &now).err().map(|e| e.to_string()));
+        }
+    }
+
+    /// One notification per share, at the first comment by somebody else; the ones after it, and
+    /// those on a later cut under the same link, stay quiet.
+    fn comments(&mut self, d: &ReviewDir, ready: &[ShareRecord], failed: &mut Vec<String>) {
+        let Some(old) = phone::commented(d) else {
+            // the first run on this Mac: shares already commented on are not news
+            let all: BTreeSet<String> = ready.iter().filter(|s| first_comment(d, &s.id, &self.owner, i64::MIN).is_some()).map(|s| s.id.clone()).collect();
+            failed.extend(phone::save_commented(d, &all).err().map(|e| e.to_string()));
+            return;
+        };
+        let mut now = old.clone();
+        now.retain(|id| d.share_dir(id).is_some_and(|p| p.is_dir()));
+        for s in ready.iter().filter(|s| !old.contains(&s.id)) {
+            let Some(c) = first_comment(d, &s.id, &self.owner, now_unix() - NEWS_SECONDS) else { continue };
+            // an id of its own, so it doesn't take the place of "ready to watch"
+            if self.tell(d, s, &format!("{}.comment", s.id), || comment_payload(s, &c), failed) {
+                now.insert(s.id.clone());
+            }
+        }
+        if now != old {
+            failed.extend(phone::save_commented(d, &now).err().map(|e| e.to_string()));
+        }
+    }
+
+    /// Send one notification to every phone. `false`: a phone is still to be tried again.
+    fn tell(&mut self, d: &ReviewDir, s: &ShareRecord, collapse: &str, body: impl FnOnce() -> Value, failed: &mut Vec<String>) -> bool {
+        let phones: Vec<Phone> = phone::phones(d).into_iter().filter(|p| !p.push.is_empty()).collect();
+        if phones.is_empty() {
+            return true;
+        }
+        if !self.service.ready() {
+            failed.push(format!("{}: no notification sent, there is no “{KEYCHAIN_ITEM}” in the Keychain", s.title));
+            return true;
+        }
+        let body = body();
+        let mut settled = true;
+        for p in phones {
+            let mark = (collapse.to_string(), s.revision, p.id.clone());
+            if self.reached.contains(&mark) {
+                continue;
+            }
+            match self.service.send(&p, collapse, &body) {
+                Sent::Ok => {
+                    self.reached.insert(mark);
+                }
+                Sent::Gone => {
+                    let _ = phone::drop_push(d, &p.id, &p.push);
+                    failed.push(format!("{}: {} no longer takes notifications", s.title, p.name));
+                }
+                Sent::Failed(e) => {
+                    failed.push(format!("{}: {}: {e}", s.title, p.name));
+                    self.wait_until = Some(Instant::now() + RETRY);
+                    settled = false;
                 }
             }
-            if settled {
-                now.insert(s.id.clone(), s.revision);
-                self.reached.retain(|(id, _, _)| *id != s.id);
-            }
         }
-        if now != old
-            && let Err(e) = phone::save_announced(d, &now)
-        {
-            failed.push(e.to_string());
-        }
-        failed
+        settled
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Rendition;
+    use crate::model::{CommentEvent, EventKind, Rendition};
     use crate::store::tests::share;
 
     /// Answers from a list, then `Ok`; records what was sent.
@@ -309,6 +379,17 @@ mod tests {
             self.sent.push((phone.name.clone(), payload.clone()));
             if self.answers.is_empty() { Sent::Ok } else { self.answers.remove(0) }
         }
+    }
+
+    fn announcer(f: Fake) -> Announcer<Fake> {
+        Announcer::new(f, "Jo Park".into())
+    }
+
+    fn comment(d: &ReviewDir, share: &str, author: &str, text: &str) {
+        let id = crate::token::new_id().unwrap();
+        let (author, text, at_unix) = (author.into(), text.into(), now_unix());
+        d.append_event(share, &CommentEvent { id: id.clone(), kind: EventKind::Add, comment: id, author, text, frame: 1, device: "d".into(), at_unix })
+            .unwrap();
     }
 
     fn put(d: &ReviewDir, id: &str, title: &str, revision: u32) {
@@ -332,7 +413,7 @@ mod tests {
     fn each_new_cut_is_announced_once_and_old_ones_never() {
         let (_t, d) = with_phone();
         put(&d, "00000000000000a1", "Day 05 v1", 0);
-        let mut a = Announcer::new(Fake::default());
+        let mut a = announcer(Fake::default());
         a.tick(&d);
         assert!(a.service.sent.is_empty(), "what was there before notifications were set up is not news");
         put(&d, "00000000000000a2", "Day 05 v2", 0);
@@ -344,7 +425,7 @@ mod tests {
         put(&d, "00000000000000a1", "Day 05 v1", 1);
         a.tick(&d);
         assert_eq!(a.service.sent[1].1["revision"], 1);
-        let mut again = Announcer::new(Fake::default());
+        let mut again = announcer(Fake::default());
         again.tick(&d);
         assert!(again.service.sent.is_empty());
     }
@@ -352,7 +433,7 @@ mod tests {
     #[test]
     fn a_failed_send_is_tried_again_and_a_dead_address_dropped() {
         let (_t, d) = with_phone();
-        let mut a = Announcer::new(Fake { answers: vec![Sent::Failed("offline".into()), Sent::Ok, Sent::Gone], ..Default::default() });
+        let mut a = announcer(Fake { answers: vec![Sent::Failed("offline".into()), Sent::Ok, Sent::Gone], ..Default::default() });
         a.tick(&d);
         put(&d, "00000000000000a1", "Day 05 v1", 0);
         assert_eq!(a.tick(&d).len(), 1);
@@ -365,6 +446,45 @@ mod tests {
         put(&d, "00000000000000a2", "Day 05 v2", 0);
         a.tick(&d);
         assert!(phone::phones(&d)[0].push.is_empty());
+    }
+
+    #[test]
+    fn a_video_is_announced_at_somebody_elses_first_comment_and_never_again() {
+        let (_t, d) = with_phone();
+        put(&d, "00000000000000a1", "Day 05 v1", 0);
+        put(&d, "00000000000000a2", "Day 05 v2", 0);
+        comment(&d, "00000000000000a1", "Ana", "from before");
+        let mut a = announcer(Fake::default());
+        a.tick(&d);
+        comment(&d, "00000000000000a1", "Ana", "more");
+        for own in ["Jo", " jo park"] {
+            comment(&d, "00000000000000a2", own, "mine");
+        }
+        a.tick(&d);
+        assert!(a.service.sent.is_empty(), "comments from before and the owner's own are not news");
+        a.service.answers = vec![Sent::Failed("offline".into())];
+        comment(&d, "00000000000000a2", "Ana", "first");
+        a.tick(&d);
+        comment(&d, "00000000000000a2", "Ana", "second");
+        a.wait_until = None;
+        a.tick(&d);
+        assert_eq!(a.service.sent.len(), 2, "tried again after a failure");
+        let sent = &a.service.sent[1].1;
+        assert_eq!(sent["review"], "00000000000000a2");
+        assert!(sent["aps"]["alert"]["body"].as_str().unwrap().contains("first"));
+        // more comments, another person, a restart: quiet
+        comment(&d, "00000000000000a2", "Rob", "third");
+        a.tick(&d);
+        assert_eq!(a.service.sent.len(), 2);
+        let mut again = announcer(Fake::default());
+        again.tick(&d);
+        // an updated cut is announced itself, the comments on it are not
+        put(&d, "00000000000000a2", "Day 05 v2", 1);
+        comment(&d, "00000000000000a2", "Ana", "fourth");
+        again.tick(&d);
+        again.tick(&d);
+        assert_eq!(again.service.sent.len(), 1);
+        assert_eq!(again.service.sent[0].1["revision"], 1);
     }
 
     #[test]
