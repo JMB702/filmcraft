@@ -145,24 +145,39 @@ The project must be saved first (comments are matched to it by path).
 
 ## Delivery
 
-Three progressive H.264/AAC MP4 files with the movie header first (faststart), served with HTTP
+Four progressive H.264/AAC MP4 files with the movie header first (faststart), served with HTTP
 Range and cached as immutable (the address carries the revision, and an older one's is gone), written by one export: the
 largest is rendered, on the GPU where it can be (Export ▸ GPU rendering: Auto, whatever the last
 export used), and the smaller ones are scaled from the same frames, so the link plays when all are
 done: **low** (fits 640×360, about 0.5 Mb/s, for a weak phone
-signal), **small** (fits 960×540, about 1.4 Mb/s, for phones) and **hd** (fits 1920×1080, about
-6 Mb/s). Links made before `low` existed have only small and hd, and work as before.
+signal), **small** (fits 960×540, about 1.4 Mb/s), **mid** (fits 1920×1080, about 3 Mb/s, for phones and
+ordinary connections) and **hd** (the same size at about 6 Mb/s). Links made before `low` or `mid`
+existed work with the files they have.
+
+Sound and picture must sit next to each other in the file. A file with all its sound at the end
+makes the browser jump between two places the whole time, and stalls every few seconds however fast
+the connection is.
+
+Through a tunnel on this Mac, files leave at 12 Mb/s at most, all viewers together. A tunnel's relay
+takes more than it can pass on and queues it, and every jump then waits seconds behind that queue.
+On the home network nothing is held back.
 
 The page starts with the file the screen and the connection can carry:
 - the reviewer's own choice from the quality chip, when they have made one;
-- the lightest on Save-Data or a link the browser calls slow;
+- the lightest on Save-Data;
 - with a measured speed (how fast the page's own script arrived), the largest file that fits with
-  headroom, phones stopping at 540p;
-- otherwise 540p on phones and cellular and the largest elsewhere.
+  headroom, phones stopping at mid;
+- otherwise the lightest on a 2G link, 540p on cellular, mid on phones and the largest elsewhere.
+
+A picked quality is never lowered by the page. A picked HD is remembered for later visits; a lighter
+one is for that visit.
 
 While playing it watches whether the picture moves. Frozen time adds up (one long freeze, or the
 many short ones of a file the link cannot quite carry): a spinner after 0.7 s, and after about
-5 s a lighter file at the same frame, for this visit only. On the lightest file it keeps loading,
+5 s a lighter file at the same frame, unless the video has been arriving faster than it plays (then
+one wobble is waited out). Fetching after a jump is not a freeze. How fast the video arrives also
+brings the larger file back: at the next jump, or while playing when there is plenty to spare, and
+no sooner than 20 s after a step down (doubling each time). On the lightest file it keeps loading,
 says so over the picture, and asks again once nothing has arrived for a while; a network error is
 retried with back-off (2 s doubling to 30 s), then on a lighter file. Coming back online or back
 to the tab retries at once. A comment posted with no connection is kept on the device, shown as

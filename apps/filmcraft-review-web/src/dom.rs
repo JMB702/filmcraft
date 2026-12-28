@@ -91,6 +91,16 @@ struct App {
     scrub_resume: bool,
     /// Stall watch and recovery (see `watch_playback`).
     watch: logic::Watch,
+    /// How fast the video arrives; what the page may do about it by itself: never below a quality
+    /// the reviewer picked, never above `cap`.
+    meter: logic::Meter,
+    chosen: bool,
+    cap: usize,
+    /// Steps down so far, whether this file's first freeze was waited out, and when to try a
+    /// larger file again.
+    drops: u32,
+    waited_out: bool,
+    climb_at: f64,
     retries: u32,
     retry_at: Option<f64>,
     /// Buffered seconds when the last stall was judged, to tell "slow" from "nothing arriving".
@@ -192,7 +202,7 @@ fn device_info(win: &Window) -> Device {
     let field = |name: &str| conn.as_ref().and_then(|c| js_sys::Reflect::get(c, &JsValue::from_str(name)).ok());
     let save_data = field("saveData").and_then(|v| v.as_bool()).unwrap_or(false);
     let cellular = field("type").and_then(|v| v.as_string()).is_some_and(|t| t == "cellular");
-    let slow = field("effectiveType").and_then(|v| v.as_string()).is_some_and(|t| matches!(t.as_str(), "slow-2g" | "2g" | "3g"));
+    let slow = field("effectiveType").and_then(|v| v.as_string()).is_some_and(|t| matches!(t.as_str(), "slow-2g" | "2g"));
     Device { viewport_width: width, save_data, cellular, slow, measured_kbps: measured_kbps(win) }
 }
 
@@ -267,7 +277,10 @@ async fn run() -> Result<(), String> {
     let outbox_key = format!("{}{}", logic::OUTBOX_KEY, token.get(..16).unwrap_or_default());
     let outbox = load(&win, &outbox_key).map(|s| logic::parse_outbox(&s)).unwrap_or_default();
     let choice = load(&win, logic::QUALITY_KEY);
-    let current = logic::pick_rendition(&info.renditions, choice.as_deref(), device_info(&win)).ok_or("no file is ready")?;
+    let about = device_info(&win);
+    let current = logic::pick_rendition(&info.renditions, choice.as_deref(), about).ok_or("no file is ready")?;
+    let chosen = info.renditions.get(current).is_some_and(|r| choice.as_deref() == Some(r.name.as_str()));
+    let cap = logic::cap(&info.renditions, about);
     let hash = win.location().hash().unwrap_or_default();
     let focus = hash.strip_prefix("#c-").filter(|id| filmcraft_review::text::is_hex(id, filmcraft_review::token::ID_HEX)).map(str::to_string);
     let device = device_secret(&win);
@@ -299,6 +312,12 @@ async fn run() -> Result<(), String> {
         scrub_sought: -1,
         scrub_resume: false,
         watch: logic::Watch::new(js_sys::Date::now()),
+        meter: logic::Meter::default(),
+        chosen,
+        cap,
+        drops: 0,
+        waited_out: false,
+        climb_at: 0.0,
         retries: 0,
         retry_at: None,
         stall_buffered: 0.0,
@@ -412,6 +431,8 @@ impl App {
             self.restore = Some((self.position(), self.playing()));
             self.els.video.set_src(&src);
             self.els.video.load();
+            self.meter.new_file();
+            self.waited_out = false;
             self.watch.reset(js_sys::Date::now());
         } else if !(now.ends_with(&src) || now.contains(&format!("{src}#"))) {
             // `#t=0.001`: Safari shows the first frame instead of black before playback
@@ -423,8 +444,12 @@ impl App {
     /// shown as soon as the video can seek.
     fn go(&mut self, frame: i64) {
         let f = self.timing.clamp(frame);
-        self.target = Some(f);
         let t = self.timing.seek_to(f);
+        // a jump fetches a new place anyway: the moment to go back to a larger file unnoticed
+        if !self.scrubbing && (t - self.els.video.current_time()).abs() > 2.0 {
+            self.climb(1.0);
+        }
+        self.target = Some(f);
         match self.restore.as_mut() {
             Some(r) => r.0 = t,
             None if self.els.video.ready_state() >= 1 => self.els.video.set_current_time(t),
@@ -432,6 +457,21 @@ impl App {
         }
         self.shown = -1;
         self.draw();
+    }
+
+    /// Back to the next larger file, when the connection has shown it carries it (`margin` times
+    /// over) and the page itself went below it.
+    fn climb(&mut self, margin: f64) {
+        let now = js_sys::Date::now();
+        if self.chosen || self.current >= self.cap || self.restore.is_some() || now < self.climb_at {
+            return;
+        }
+        let best = self.meter.best().map(|k| k / margin);
+        if self.renditions.get(self.current + 1).is_some_and(|r| logic::can_climb(r, best)) {
+            self.current += 1;
+            self.climb_at = now + logic::climb_wait_ms(self.drops);
+            self.load_file(true);
+        }
     }
 
     /// Jump by `seconds` (the skip buttons, J and L), playing on if it was playing.
@@ -538,7 +578,7 @@ impl App {
         let v = &self.els.video;
         let broken = v.error().is_some();
         let active = !broken && ((!v.paused() && !v.ended()) || v.seeking() || self.restore.is_some());
-        let verdict = self.watch.tick(now, active, v.current_time());
+        let verdict = self.watch.tick(now, active, v.seeking() || self.restore.is_some(), v.current_time());
         let busy = verdict != logic::Stall::Fine;
         if busy != self.busy_shown {
             self.busy_shown = busy;
@@ -573,7 +613,22 @@ impl App {
         if (now - self.buf_drawn).abs() >= 400.0 {
             self.buf_drawn = now;
             self.draw_buffered();
+            let v = &self.els.video;
+            // 2: NETWORK_LOADING
+            let loading = self.restore.is_none() && v.network_state() == 2;
+            let kbps = self.renditions.get(self.current).map_or(0, |r| r.bitrate_kbps);
+            self.meter.sample(now, self.buffered_total(), loading, kbps);
+            // while it plays a larger file costs a short wait, so only when it is clearly carried
+            if self.playing() && !self.scrubbing && !self.els.video.seeking() {
+                self.climb(1.5);
+            }
         }
+    }
+
+    fn step_down(&mut self, now: f64) {
+        self.current = self.current.saturating_sub(1);
+        self.drops = self.drops.saturating_add(1);
+        self.climb_at = now + logic::climb_wait_ms(self.drops);
     }
 
     fn stuck(&mut self, now: f64) {
@@ -582,11 +637,13 @@ impl App {
             self.note("No connection. The video continues when it's back.", 0.0, true);
             return;
         }
-        if self.current > 0 {
-            // a lighter file, for this visit only (the reviewer's saved choice stays)
-            self.current -= 1;
+        let wobble = !self.waited_out && self.renditions.get(self.current).is_some_and(|r| logic::carries(r, self.meter.lately()));
+        self.waited_out = true;
+        if self.current > 0 && !self.chosen && !wobble {
+            // a lighter file, until the connection is up to the larger one again
+            self.step_down(now);
             self.load_file(true);
-            self.note("Slow connection: switched to a lighter video.", 6000.0, false);
+            self.note("Slow connection: switched to a lighter video for now.", 6000.0, false);
         } else {
             self.note("Slow connection. Still loading…", 0.0, true);
             if self.retry_at.is_none() {
@@ -608,7 +665,7 @@ impl App {
         }
         // the same file twice, then a lighter one if there is one
         if self.retries > 2 && self.current > 0 {
-            self.current -= 1;
+            self.step_down(now);
             self.retries = 1;
         }
         self.note("Connection problem. Trying again…", 0.0, true);
@@ -1306,8 +1363,9 @@ fn wire_steps(app: &Shared) {
             if a.renditions.len() > 1 {
                 a.current = (a.current + 1) % a.renditions.len();
                 if let Some(r) = a.renditions.get(a.current) {
-                    save(&a.win, logic::QUALITY_KEY, &r.name);
+                    save(&a.win, logic::QUALITY_KEY, logic::kept_choice(r));
                 }
+                a.chosen = true;
                 a.retries = 0;
                 a.retry_at = None;
                 a.clear_note();

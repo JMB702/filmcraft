@@ -67,6 +67,34 @@ const SSE_PING: Duration = Duration::from_secs(20);
 /// How often the folder is checked for a cut to announce to the phones.
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(3);
 
+/// Files leave through a tunnel at this rate, all viewers together, in bits a second. A tunnel's
+/// relay queues whatever is sent faster than it can pass on (Tailscale Funnel passes about 20 Mb/s
+/// and queues seconds of it), and then each jump, note and new request waits behind that queue:
+/// 2 to 7 s measured with one video loading flat out, 0.1 s below 12 Mb/s.
+const TUNNEL_RATE: f64 = 12e6;
+/// One piece of a paced file, and how far a pause in sending may be made up for at once.
+const PIECE: u64 = 32 * 1024;
+const CATCH_UP: Duration = Duration::from_millis(100);
+
+/// Spreads what is sent over time: each piece books the next stretch of the line.
+struct Pacer {
+    free_at: Mutex<Instant>,
+}
+
+impl Pacer {
+    fn new(now: Instant) -> Self {
+        Self { free_at: Mutex::new(now) }
+    }
+
+    /// Book `bytes`: how long to wait before sending them.
+    fn book(&self, now: Instant, bytes: u64) -> Duration {
+        let mut free = lock(&self.free_at);
+        let start = now.checked_sub(CATCH_UP).map_or(now, |t| t.max(*free));
+        *free = start + Duration::from_secs_f64(bytes as f64 * 8.0 / TUNNEL_RATE);
+        start.saturating_duration_since(now)
+    }
+}
+
 /// How a server run behaves.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -120,6 +148,8 @@ pub struct State {
     changed: Condvar,
     limiter: Mutex<Limiter>,
     marks: Mutex<Limiter>,
+    /// Files on their way through a tunnel.
+    tunnel: Pacer,
     conns: AtomicUsize,
     sse: AtomicUsize,
     per_ip: Mutex<HashMap<IpAddr, (usize, usize)>>,
@@ -143,6 +173,7 @@ impl State {
             changed: Condvar::new(),
             limiter: Mutex::new(Limiter::new(BURST, REFILL)),
             marks: Mutex::new(Limiter::new(MARK_BURST, MARK_REFILL)),
+            tunnel: Pacer::new(Instant::now()),
             conns: AtomicUsize::new(0),
             sse: AtomicUsize::new(0),
             per_ip: Mutex::new(HashMap::new()),
@@ -184,6 +215,11 @@ impl State {
         self.stop.store(true, Ordering::Release);
         self.changed.notify_all();
     }
+}
+
+/// Whether a request came through a tunnel on this Mac.
+fn tunnelled(peer: IpAddr, req: &Request) -> bool {
+    peer.is_loopback() && client_ip(peer, req) != peer
 }
 
 /// The client's address for limits: through a tunnel on this Mac (loopback), the address the
@@ -398,7 +434,7 @@ fn route(req: &Request, w: &mut TcpStream, peer: SocketAddr, state: &State) -> i
             return change_comment(w, req, peer, state, &share, id);
         }
         if get && let Some(file) = s.strip_prefix("v/") {
-            return video(w, req, state, &share, file);
+            return video(w, req, peer, state, &share, file);
         }
     }
     match (req.method.as_str(), sub) {
@@ -551,7 +587,7 @@ fn app_feedback(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &Stat
             None => error_reply(w, 404, missing, &[]),
         },
         ("GET" | "HEAD", Some(n), "shot") => match state.reports.shot(n) {
-            Some((path, mime)) => send_file(w, req, &path, mime, "private, max-age=86400", head),
+            Some((path, mime)) => send_file(w, req, &path, mime, "private, max-age=86400", None),
             None => error_reply(w, 404, "That report has no picture.", &[]),
         },
         ("POST", Some(n), "") => {
@@ -931,8 +967,7 @@ fn stream_events(w: &mut TcpStream, state: &State, share: &ShareRecord) -> io::R
     }
 }
 
-fn video(w: &mut TcpStream, req: &Request, state: &State, share: &ShareRecord, file: &str) -> io::Result<bool> {
-    let head = req.method == "HEAD";
+fn video(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &State, share: &ShareRecord, file: &str) -> io::Result<bool> {
     let Some(name) = file.strip_suffix(".mp4") else { return not_found(w, req) };
     if !share.renditions.iter().any(|r| r.name == name) {
         return not_found(w, req);
@@ -946,12 +981,13 @@ fn video(w: &mut TcpStream, req: &Request, state: &State, share: &ShareRecord, f
         Some(_) => return not_found(w, req),
         None => "private, no-cache",
     };
-    send_file(w, req, &path, "video/mp4", cache, head)
+    send_file(w, req, &path, "video/mp4", cache, tunnelled(peer.ip(), req).then_some(&state.tunnel))
 }
 
 /// Serve a file with byte ranges, so a player on a bad connection asks again for only the part it
-/// is missing. `cache`: the `Cache-Control` value.
-fn send_file(w: &mut TcpStream, req: &Request, path: &Path, mime: &str, cache: &str, head: bool) -> io::Result<bool> {
+/// is missing. `cache`: the `Cache-Control` value. `pace`: send it no faster than this.
+fn send_file(w: &mut TcpStream, req: &Request, path: &Path, mime: &str, cache: &str, pace: Option<&Pacer>) -> io::Result<bool> {
+    let head = req.method == "HEAD";
     let Ok(mut f) = std::fs::File::open(path) else { return not_found(w, req) };
     let meta = f.metadata()?;
     let len = meta.len();
@@ -987,7 +1023,22 @@ fn send_file(w: &mut TcpStream, req: &Request, path: &Path, mime: &str, cache: &
     http::write_head(w, status, &h, false)?;
     if !head {
         f.seek(SeekFrom::Start(start))?;
-        let copied = io::copy(&mut f.take(count), w)?;
+        let copied = match pace {
+            None => io::copy(&mut f.take(count), w)?,
+            Some(p) => {
+                let mut copied = 0;
+                while copied < count {
+                    let piece = PIECE.min(count - copied);
+                    std::thread::sleep(p.book(Instant::now(), piece));
+                    let n = io::copy(&mut Read::by_ref(&mut f).take(piece), w)?;
+                    copied += n;
+                    if n < piece {
+                        break;
+                    }
+                }
+                copied
+            }
+        };
         if copied != count {
             // the file shrank under us: the client must not take this response as complete
             return Ok(false);

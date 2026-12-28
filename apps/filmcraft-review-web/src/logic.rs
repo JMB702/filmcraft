@@ -9,7 +9,8 @@ use filmcraft_time::FrameRate;
 /// `localStorage` keys. The name and device secret are per device, for every review link.
 pub const NAME_KEY: &str = "filmcraft-review-name";
 pub const DEVICE_KEY: &str = "filmcraft-review-device";
-pub const QUALITY_KEY: &str = "filmcraft-review-quality";
+/// Only a picked HD is kept ([`kept_choice`]). (`filmcraft-review-quality` also kept low ones.)
+pub const QUALITY_KEY: &str = "filmcraft-review-hd";
 /// Comment ids this device wrote, per link (prefix + the first 16 characters of the token).
 pub const OWN_KEY: &str = "filmcraft-review-own-";
 /// At most this many own comment ids are remembered per link.
@@ -106,7 +107,8 @@ pub struct Device {
     pub save_data: bool,
     /// `navigator.connection.type == "cellular"` (Android Chrome only).
     pub cellular: bool,
-    /// `navigator.connection.effectiveType` is `slow-2g`, `2g` or `3g`.
+    /// `navigator.connection.effectiveType` is `slow-2g` or `2g`. (`3g` only says that
+    /// answers take a quarter of a second, which is ordinary through a tunnel.)
     pub slow: bool,
     /// The download speed the page measured on its own files, in kbit/s (see [`throughput_kbps`]).
     pub measured_kbps: Option<f64>,
@@ -115,12 +117,26 @@ pub struct Device {
 /// A file plays without stalling when the connection carries this many times its bitrate.
 const HEADROOM: f64 = 1.5;
 
+/// The heaviest file a phone starts with or climbs to: 1080p at 3 Mb/s. The full-weight file is
+/// theirs for the asking.
+const PHONE_KBPS: u32 = 3000;
+
+/// The largest file the page goes to by itself. Renditions are smallest first.
+pub fn cap(ready: &[Rendition], d: Device) -> usize {
+    let phone = d.viewport_width.is_finite() && d.viewport_width > 0.0 && d.viewport_width < 700.0;
+    if d.save_data {
+        0
+    } else if phone || d.cellular {
+        ready.iter().rposition(|r| r.bitrate_kbps <= PHONE_KBPS).unwrap_or(0)
+    } else {
+        ready.len().saturating_sub(1)
+    }
+}
+
 /// The file to start with. Renditions are smallest first.
 /// - The reviewer's own choice, when that file is ready.
-/// - The smallest on Save-Data or a link the browser calls slow.
-/// - With a measured speed: the largest file the connection carries with headroom (phones stop at
-///   540p: a larger picture is wasted on the screen).
-/// - Without one: 540p on phones and cellular, else the largest.
+/// - With a measured speed: the largest file the connection carries with headroom, up to [`cap`].
+/// - Without one: the smallest on a link the browser calls slow, 540p on cellular, else [`cap`].
 pub fn pick_rendition(ready: &[Rendition], choice: Option<&str>, d: Device) -> Option<usize> {
     if ready.is_empty() {
         return None;
@@ -128,22 +144,100 @@ pub fn pick_rendition(ready: &[Rendition], choice: Option<&str>, d: Device) -> O
     if let Some(i) = choice.and_then(|c| ready.iter().position(|r| r.name == c)) {
         return Some(i);
     }
-    if d.save_data || d.slow {
-        return Some(0);
-    }
-    let phone = d.viewport_width.is_finite() && d.viewport_width > 0.0 && d.viewport_width < 700.0;
+    let cap = cap(ready, d);
     let sd = ready.iter().rposition(|r| r.height <= 540 && r.width <= 960).unwrap_or(0);
-    let cap = if phone { sd } else { ready.len() - 1 };
     match d.measured_kbps.filter(|k| k.is_finite() && *k > 0.0) {
         Some(k) => Some(ready.iter().take(cap + 1).rposition(|r| f64::from(r.bitrate_kbps) * HEADROOM <= k).unwrap_or(0)),
-        None if phone || d.cellular => Some(sd),
-        None => Some(ready.len() - 1),
+        None if d.slow => Some(0),
+        None if d.cellular => Some(sd.min(cap)),
+        None => Some(cap),
     }
+}
+
+/// The picked quality to remember for later visits. A lighter pick is for this visit: the next
+/// one may be on a better connection.
+pub fn kept_choice(r: &Rendition) -> &str {
+    if r.height.min(r.width) >= 720 || r.bitrate_kbps >= PHONE_KBPS { &r.name } else { "" }
+}
+
+/// How fast the video itself is arriving, from its buffered seconds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Meter {
+    last: Option<(f64, f64)>,
+    /// kbit/s of the latest stretches in which the browser was loading, newest last.
+    rates: Vec<f64>,
+}
+
+impl Meter {
+    const STRETCH_MS: f64 = 1000.0;
+    const KEEP: usize = 20;
+
+    /// `buffered`: seconds of the file held. `loading`: the browser is fetching now.
+    pub fn sample(&mut self, now: f64, buffered: f64, loading: bool, bitrate_kbps: u32) {
+        if !now.is_finite() || !buffered.is_finite() || !loading {
+            self.last = None;
+            return;
+        }
+        let Some((at, had)) = self.last else {
+            self.last = Some((now, buffered));
+            return;
+        };
+        let ms = now - at;
+        if (0.0..Self::STRETCH_MS).contains(&ms) {
+            return;
+        }
+        self.last = Some((now, buffered));
+        // a hidden tab, or old parts thrown away: says nothing
+        if !(0.0..=5000.0).contains(&ms) || buffered < had {
+            return;
+        }
+        self.rates.push((buffered - had) * 1000.0 / ms * f64::from(bitrate_kbps));
+        if self.rates.len() > Self::KEEP {
+            self.rates.remove(0);
+        }
+    }
+
+    /// A new file: the next stretch starts afresh (what the connection carried still counts).
+    pub fn new_file(&mut self) {
+        self.last = None;
+    }
+
+    /// What the connection carried lately (the last few stretches).
+    pub fn lately(&self) -> Option<f64> {
+        let v = self.rates.get(self.rates.len().saturating_sub(5)..).filter(|v| !v.is_empty())?;
+        Some(v.iter().sum::<f64>() / v.len() as f64)
+    }
+
+    /// What it can carry: the second-best stretch, because a browser with enough in hand loads
+    /// only as fast as it plays, and one stretch alone may have come from the cache.
+    pub fn best(&self) -> Option<f64> {
+        let mut v = self.rates.clone();
+        v.sort_by(f64::total_cmp);
+        v.len().checked_sub(2).and_then(|i| v.get(i).copied())
+    }
+}
+
+/// The connection carries this file, so a freeze was a passing wobble: wait it out.
+pub fn carries(r: &Rendition, lately_kbps: Option<f64>) -> bool {
+    lately_kbps.is_some_and(|k| k >= f64::from(r.bitrate_kbps) * 1.1)
+}
+
+/// Whether the connection has shown it carries the larger file `r`.
+pub fn can_climb(r: &Rendition, best_kbps: Option<f64>) -> bool {
+    best_kbps.is_some_and(|k| k >= f64::from(r.bitrate_kbps) * HEADROOM)
+}
+
+/// How long after the `drops`th step down before a step up is tried: 20 s, doubling, at most 5
+/// minutes, so a link on the edge does not swing back and forth.
+pub fn climb_wait_ms(drops: u32) -> f64 {
+    (20_000.0 * f64::from(1u32 << drops.clamp(1, 5).saturating_sub(1))).min(300_000.0)
 }
 
 /// The quality chip's label for a rendition.
 pub fn quality_label(r: &Rendition) -> &'static str {
-    if r.height >= 720 || r.width >= 1280 {
+    if r.name == "hd" {
+        "HD+"
+    } else if r.height >= 720 || r.width >= 1280 || r.name == "mid" {
         "HD"
     } else if r.height <= 400 && r.width <= 720 {
         "Low"
@@ -175,13 +269,16 @@ pub enum Stall {
 
 /// Watches whether the video's time advances while it should, every animation frame. Frozen time
 /// adds to a debt and playing pays it off slowly, so one long freeze and a run of short ones (a
-/// file the connection cannot quite carry plays in sub-second bursts) both come to "stuck".
+/// file the connection cannot quite carry plays in sub-second bursts) both come to "stuck". The
+/// wait after a jump is not a freeze: a reviewer who jumps from note to note has a fine connection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Watch {
     last_time: f64,
     last_tick: f64,
     moved_at: f64,
     debt: f64,
+    /// Fetching after a jump or a new file: not a freeze, until playback has moved again.
+    settling: bool,
 }
 
 impl Watch {
@@ -191,11 +288,13 @@ impl Watch {
     pub const GRACE_MS: f64 = 150.0;
     /// This much frozen time is stuck.
     pub const BUDGET_MS: f64 = 5000.0;
+    /// A jump or a new file that has shown nothing for this long is stuck too.
+    pub const SETTLE_MS: f64 = 8000.0;
     /// A second of playing forgives this much of a second of freezing.
     pub const FORGIVE: f64 = 0.2;
 
     pub fn new(now: f64) -> Watch {
-        Watch { last_time: 0.0, last_tick: now, moved_at: now, debt: 0.0 }
+        Watch { last_time: 0.0, last_tick: now, moved_at: now, debt: 0.0, settling: true }
     }
 
     /// Start counting afresh (a new file, a retry).
@@ -203,10 +302,12 @@ impl Watch {
         self.moved_at = now;
         self.last_tick = now;
         self.debt = 0.0;
+        self.settling = true;
     }
 
-    /// `active`: the video should be moving or seeking. `time`: its `currentTime`.
-    pub fn tick(&mut self, now: f64, active: bool, time: f64) -> Stall {
+    /// `active`: the video should be moving or seeking. `seeking`: it is fetching a new place or a
+    /// new file. `time`: its `currentTime`.
+    pub fn tick(&mut self, now: f64, active: bool, seeking: bool, time: f64) -> Stall {
         if !now.is_finite() {
             return Stall::Fine;
         }
@@ -218,6 +319,7 @@ impl Watch {
         if moved {
             self.last_time = time;
         }
+        self.settling = seeking || (self.settling && !(moved && active));
         // frames stopped (the tab was hidden, the phone locked): that gap is not a freeze
         if !active || !(0.0..=2000.0).contains(&gap) {
             self.moved_at = now;
@@ -229,6 +331,13 @@ impl Watch {
             return Stall::Fine;
         }
         let waited = now - self.moved_at;
+        if self.settling {
+            if waited >= Self::SETTLE_MS {
+                self.moved_at = now;
+                return Stall::Stuck;
+            }
+            return if waited >= Self::SHOW_MS { Stall::Buffering } else { Stall::Fine };
+        }
         if waited > Self::GRACE_MS {
             self.debt += gap;
         }
@@ -558,44 +667,87 @@ mod tests {
         assert_eq!(t.frame_at_x(f64::NAN, 300.0), 0);
     }
 
+    fn file(name: &str, w: u32, h: u32, k: u32) -> Rendition {
+        Rendition { name: name.into(), width: w, height: h, bitrate_kbps: k }
+    }
+
     #[test]
     fn the_starting_file_fits_the_screen_and_the_connection() {
-        let r = |name: &str, w, h, k| Rendition { name: name.into(), width: w, height: h, bitrate_kbps: k };
-        let three = [r("low", 640, 360, 500), r("small", 960, 540, 1400), r("hd", 1920, 1080, 6000)];
-        let two = [r("small", 960, 540, 1400), r("hd", 1920, 1080, 6000)];
+        let all = [file("low", 640, 360, 500), file("small", 960, 540, 1400), file("mid", 1920, 1080, 3000), file("hd", 1920, 1080, 6000)];
+        // links made before `mid`
+        let old = [file("small", 960, 540, 1400), file("hd", 1920, 1080, 6000)];
         let phone = Device { viewport_width: 390.0, ..Default::default() };
         let desk = Device { viewport_width: 1400.0, ..Default::default() };
+        let name = |v: &[Rendition], choice: Option<&str>, d: Device| pick_rendition(v, choice, d).map(|i| v[i].name.clone()).unwrap_or_default();
         assert_eq!(pick_rendition(&[], None, desk), None);
-        // no measurement: 540p on phones and cellular, the largest elsewhere
-        assert_eq!(pick_rendition(&three, None, phone), Some(1));
-        assert_eq!(pick_rendition(&two, None, phone), Some(0));
-        assert_eq!(pick_rendition(&three, None, desk), Some(2));
-        assert_eq!(pick_rendition(&three, None, Device { cellular: true, ..desk }), Some(1));
-        // a slow link or Save-Data: the lightest
-        assert_eq!(pick_rendition(&three, None, Device { slow: true, ..desk }), Some(0));
-        assert_eq!(pick_rendition(&three, None, Device { save_data: true, ..phone }), Some(0));
-        // measured: the largest file with headroom, phones stopping at 540p
-        let at = |d: Device, k: f64| pick_rendition(&three, None, Device { measured_kbps: Some(k), ..d });
-        assert_eq!(at(phone, 600.0), Some(0));
-        assert_eq!(at(phone, 2000.0), Some(0));
-        assert_eq!(at(phone, 2100.0), Some(1));
-        assert_eq!(at(phone, 50_000.0), Some(1));
-        assert_eq!(at(desk, 8000.0), Some(1));
-        assert_eq!(at(desk, 9000.0), Some(2));
-        assert_eq!(at(desk, 10.0), Some(0));
+        // no measurement: a phone gets the lighter 1080p, a computer the full one
+        assert_eq!(name(&all, None, phone), "mid");
+        assert_eq!(name(&old, None, phone), "small");
+        assert_eq!(name(&all, None, desk), "hd");
+        assert_eq!(name(&all, None, Device { cellular: true, ..desk }), "small");
+        assert_eq!(name(&all, None, Device { slow: true, ..desk }), "low");
+        assert_eq!(name(&all, None, Device { save_data: true, ..phone }), "low");
+        // measured: the largest file with headroom, whatever the browser guesses
+        let at = |d: Device, k: f64| name(&all, None, Device { measured_kbps: Some(k), ..d });
+        assert_eq!(at(phone, 600.0), "low");
+        assert_eq!(at(phone, 50_000.0), "mid");
+        assert_eq!(at(desk, 8000.0), "mid");
+        assert_eq!(at(desk, 9000.0), "hd");
+        assert_eq!(at(Device { slow: true, ..desk }, 9000.0), "hd");
         for bad in [f64::NAN, f64::INFINITY, 0.0, -5.0] {
-            assert!(pick_rendition(&three, None, Device { measured_kbps: Some(bad), viewport_width: bad, ..Default::default() }).is_some());
+            assert!(pick_rendition(&all, None, Device { measured_kbps: Some(bad), viewport_width: bad, ..Default::default() }).is_some());
         }
-        // the reviewer's choice wins when that file is ready
-        assert_eq!(pick_rendition(&three, Some("hd"), Device { slow: true, ..phone }), Some(2));
-        assert_eq!(pick_rendition(&two, Some("low"), phone), Some(0));
-        assert_eq!(quality_label(&three[0]), "Low");
-        assert_eq!(quality_label(&three[1]), "SD");
-        assert_eq!(quality_label(&three[2]), "HD");
+        // the reviewer's choice wins when that file is ready; only an HD one lasts past the visit
+        assert_eq!(name(&all, Some("hd"), Device { slow: true, ..phone }), "hd");
+        assert_eq!(name(&old, Some("mid"), phone), "small");
+        assert_eq!(all.iter().map(kept_choice).collect::<Vec<_>>(), ["", "", "mid", "hd"]);
+        let labels: std::collections::BTreeSet<_> = all.iter().map(quality_label).collect();
+        assert_eq!(labels.len(), all.len(), "each has its own name");
         assert_eq!(throughput_kbps(370_000.0, 2960.0), Some(1000.0));
         assert_eq!(throughput_kbps(0.0, 500.0), None);
         assert_eq!(throughput_kbps(370_000.0, 3.0), None);
         assert_eq!(throughput_kbps(f64::NAN, f64::NAN), None);
+    }
+
+    #[test]
+    fn the_page_steps_down_for_a_slow_link_only_and_finds_its_way_back() {
+        let (small, mid) = (file("small", 960, 540, 1400), file("mid", 1920, 1080, 3000));
+        // a second of wall time brings `secs` of video
+        let feed = |m: &mut Meter, now: &mut f64, had: &mut f64, n: usize, secs: f64, kbps: u32| {
+            for _ in 0..n {
+                m.sample(*now, *had, true, kbps);
+                *now += 1000.0;
+                *had += secs;
+            }
+            m.sample(*now, *had, true, kbps);
+        };
+        let (mut m, mut now, mut had) = (Meter::default(), 0.0, 0.0);
+        assert!(!carries(&mid, m.lately()) && !can_climb(&mid, m.best()), "nothing is known yet");
+        // 1080p arrives at two thirds of the speed it plays at
+        feed(&mut m, &mut now, &mut had, 6, 0.67, 3000);
+        assert!(!carries(&mid, m.lately()));
+        // the lighter file arrives at just over its own speed: not enough for the larger one
+        m.new_file();
+        feed(&mut m, &mut now, &mut had, 6, 1.4, 1400);
+        assert!(carries(&small, m.lately()) && !can_climb(&mid, m.best()));
+        // the link recovers; then the browser has enough in hand and only tops it up
+        feed(&mut m, &mut now, &mut had, 4, 5.0, 1400);
+        feed(&mut m, &mut now, &mut had, 10, 1.0, 1400);
+        assert!(can_climb(&mid, m.best()));
+        // one burst (a stretch from the cache) proves nothing
+        let mut m = Meter::default();
+        feed(&mut m, &mut now, &mut had, 3, 1.0, 1400);
+        feed(&mut m, &mut now, &mut had, 1, 60.0, 1400);
+        assert!(!can_climb(&mid, m.best()));
+        // idle time, a hidden tab and thrown-away parts are not measurements
+        let mut m = Meter::default();
+        for (at, had, loading) in
+            [(0.0, 0.0, true), (1000.0, 9.0, false), (2000.0, 9.0, true), (60_000.0, 9.0, true), (61_000.0, 1.0, true), (f64::NAN, 5.0, true)]
+        {
+            m.sample(at, had, loading, 1400);
+        }
+        assert_eq!(m, Meter::default());
+        assert!(climb_wait_ms(1) < climb_wait_ms(2) && climb_wait_ms(9) <= 300_000.0);
     }
 
     #[test]
@@ -611,7 +763,7 @@ mod tests {
                     if moving {
                         *t += 0.016;
                     }
-                    let v = w.tick(*now, active, *t);
+                    let v = w.tick(*now, active, false, *t);
                     if v == Stall::Stuck && stuck_at.is_none() {
                         stuck_at = Some(*now - start);
                     }
@@ -640,6 +792,28 @@ mod tests {
         w.reset(now);
         let fine: Vec<(f64, bool, bool)> = (0..40).flat_map(|_| [(9000.0, true, true), (600.0, true, false)]).collect();
         assert_eq!(run(&mut w, &mut now, &mut t, &fine).1, None);
+        // a reviewer going from note to note: two seconds to fetch each place, a second of watching.
+        // It used to add up to stuck, and the page took the quality away
+        let mut w = Watch::new(now);
+        for _ in 0..60 {
+            for i in 0..190 {
+                now += 16.0;
+                t += if i == 0 {
+                    30.0
+                } else if i > 125 {
+                    0.016
+                } else {
+                    0.0
+                };
+                assert_ne!(w.tick(now, true, i < 125, t), Stall::Stuck);
+            }
+        }
+        // a jump that never arrives is
+        let mut verdicts = (0..700).map(|_| {
+            now += 16.0;
+            w.tick(now, true, true, t)
+        });
+        assert!(verdicts.any(|v| v == Stall::Stuck));
         // fast screens (120 Hz phones, 160 Hz here): each frame moves the video only a few
         // milliseconds, and that is still playing
         for frame_ms in [4.0, 6.0, 8.3] {
@@ -647,17 +821,17 @@ mod tests {
             while now < 30_000.0 {
                 now += frame_ms;
                 t += frame_ms / 1000.0;
-                assert_eq!(w.tick(now, true, t), Stall::Fine, "{frame_ms} ms frames at {now}");
+                assert_eq!(w.tick(now, true, false, t), Stall::Fine, "{frame_ms} ms frames at {now}");
             }
         }
         // the tab was hidden for a minute: no frames, so no freeze
         let mut w = Watch::new(0.0);
-        assert_eq!(w.tick(16.0, true, 1.0), Stall::Fine);
-        assert_eq!(w.tick(60_000.0, true, 1.0), Stall::Fine);
-        assert_eq!(w.tick(60_016.0, true, 1.0), Stall::Fine);
+        assert_eq!(w.tick(16.0, true, false, 1.0), Stall::Fine);
+        assert_eq!(w.tick(60_000.0, true, false, 1.0), Stall::Fine);
+        assert_eq!(w.tick(60_016.0, true, false, 1.0), Stall::Fine);
         // hostile clocks and times
         for bad in [f64::NAN, f64::INFINITY, -1.0] {
-            let _ = w.tick(bad, true, bad);
+            let _ = w.tick(bad, true, false, bad);
         }
         assert_eq!([1, 2, 3, 4, 5, 9, 0].map(backoff_ms), [2000.0, 4000.0, 8000.0, 16_000.0, 30_000.0, 30_000.0, 2000.0]);
     }

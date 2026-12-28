@@ -87,7 +87,8 @@ fn dir(s: &Session, cmd: &str) -> Result<ReviewDir> {
 }
 
 /// The renditions for a sequence of `w`×`h`, smallest first: `low` within 640×360 for a weak phone signal,
-/// `small` within 960×540 for phones, `hd` within 1920×1080. Sizes the sequence is too small for
+/// `small` within 960×540 for phones, `mid` within 1920×1080 at a weight a home connection behind a
+/// tunnel carries, `hd` the same at full weight. Sizes the sequence is too small for
 /// are left out.
 pub fn renditions(w: u32, h: u32) -> Vec<Rendition> {
     fn fit(w: u32, h: u32, mw: u32, mh: u32) -> (u32, u32) {
@@ -97,9 +98,10 @@ pub fn renditions(w: u32, h: u32) -> Vec<Rendition> {
         (even(f64::from(w) * s), even(f64::from(h) * s))
     }
     let mut out: Vec<Rendition> = Vec::new();
-    for (name, mw, mh, kbps) in [("low", 640, 360, 500), ("small", 960, 540, 1400), ("hd", 1920, 1080, 6000)] {
+    for (name, mw, mh, kbps) in [("low", 640, 360, 500), ("small", 960, 540, 1400), ("mid", 1920, 1080, 3000), ("hd", 1920, 1080, 6000)] {
         let (rw, rh) = fit(w, h, mw, mh);
-        if out.last().is_none_or(|l| (l.width, l.height) != (rw, rh)) {
+        // `hd` is `mid`'s picture at twice the weight; a sequence too small for `mid` needs neither
+        if out.last().is_none_or(|l| (l.width, l.height) != (rw, rh) || l.name == "mid") {
             out.push(Rendition { name: name.into(), width: rw, height: rh, bitrate_kbps: kbps });
         }
     }

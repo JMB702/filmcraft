@@ -173,6 +173,38 @@ fn video_is_served_in_ranges() {
 }
 
 #[test]
+fn video_through_a_tunnel_leaves_no_queue_behind() {
+    // two viewers ask at once: together they get the tunnel's rate and no more, after a pause too
+    let start_at = Instant::now();
+    let p = Pacer::new(start_at);
+    let mut now = start_at + Duration::from_secs(60);
+    let began = now;
+    let bytes: u64 = 2_000_000;
+    let mut sent = 0;
+    while sent < bytes {
+        now += p.book(now, PIECE);
+        sent += PIECE;
+    }
+    let rate = sent as f64 * 8.0 / (now - began + CATCH_UP).as_secs_f64();
+    assert!(rate <= TUNNEL_RATE * 1.05 && rate > TUNNEL_RATE * 0.8, "{rate}");
+    // the bytes are the same as without one, and only a tunnel is held to it
+    let r = start();
+    let big: Vec<u8> = (0..PIECE * 40 + 7).map(|i| (i % 251) as u8).collect();
+    std::fs::write(r.dir.media_path(&r.share.id, "hd", 0).unwrap(), &big).unwrap();
+    let v = format!("/r/{}/v/hd.mp4?v=0", r.share.token);
+    let through = |h: &[(&str, &str)]| {
+        let t = Instant::now();
+        (req(r.addr, "GET", &v, h, b""), t.elapsed())
+    };
+    let (home, quick) = through(&[]);
+    let (away, slow) = through(&[("X-Forwarded-For", "203.0.113.9")]);
+    assert!(home.body == big && away.body == big);
+    assert!(slow > quick);
+    let (part, _) = through(&[("X-Forwarded-For", "203.0.113.9"), ("Range", "bytes=5-70000")]);
+    assert_eq!((part.status, part.body == big[5..=70_000]), (206, true));
+}
+
+#[test]
 fn a_comment_is_on_disk_before_it_is_acknowledged_and_reaches_live_pages() {
     let r = start();
     let base = format!("/r/{}/", r.share.token);
