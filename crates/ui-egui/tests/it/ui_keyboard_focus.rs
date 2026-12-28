@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::support::demo_session;
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{By, NodeT, Queryable};
 use filmcraft_ui_egui::{FilmcraftApp, dock::PanelKind, state::Tool};
 
 fn key(h: &mut Harness<'_, FilmcraftApp>, key: Key, modifiers: Modifiers) {
@@ -50,7 +50,7 @@ fn tool_shortcuts_pick_tools_and_traversal_changes_nothing() {
 }
 
 /// The shortcuts come first, as in Premiere: after a click on a workspace tab, a bin in the Project panel or a track
-/// header (each takes the keyboard focus), and with nothing focused over the monitors (whose canvases read the arrows
+/// header or a clip (each takes the keyboard focus), and with nothing focused over the monitors (whose canvases read the arrows
 /// as nudges), Space plays and stops, the arrows step the playhead and End goes to the end. A control the keyboard
 /// reached keeps its keys (the test above).
 #[test]
@@ -62,16 +62,22 @@ fn shortcuts_run_after_a_click_on_a_control() {
     });
     h.run_steps(6);
     shortcuts_act(&mut h, "nothing");
-    for what in ["a bin", "a track header", "a workspace tab"] {
+    for what in ["a bin", "a track header", "a clip", "a workspace tab"] {
         let rect = match what {
             "a workspace tab" => rect_of(h.get_by_role_and_label(egui::accesskit::Role::Tab, "Edit")),
+            // a clip on V1: its key is `timeline.clip.<id>`, with no part after the id
+            "a clip" => {
+                let v1 = &h.state().session.active_sequence().expect("the demo sequence is open").video_tracks[0];
+                let id = format!("timeline.clip.{}", v1.items[0].id.0);
+                rect_of(h.get(By::new().predicate(move |n| n.author_id() == Some(id.as_str()))))
+            }
             "a bin" => rect_of(h.get_by_label("Footage, 6 items")),
             _ => rect_of(h.get_by_role_and_label(egui::accesskit::Role::Row, "V1")),
         };
         click(&mut h, rect.center());
         assert!(h.ctx.memory(|m| m.focused()).is_some(), "the click on {what} focused it");
         shortcuts_act(&mut h, what);
-        if what == "a track header" {
+        if matches!(what, "a track header" | "a clip") {
             key(&mut h, Key::Home, Modifiers::NONE);
             let start = h.state().session.playhead();
             key(&mut h, Key::ArrowDown, Modifiers::NONE);
@@ -81,7 +87,6 @@ fn shortcuts_run_after_a_click_on_a_control() {
 }
 
 fn rect_of(node: egui_kittest::Node<'_>) -> egui::Rect {
-    use egui_kittest::kittest::NodeT;
     let b = node.accesskit_node().bounding_box().expect("the node is laid out");
     egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))
 }
