@@ -7,7 +7,7 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Segmented, Swatch};
 use craft::ui::contract::overlay::Anchor;
-use craft::ui::contract::{Bind, CollectionEvent, Entry, LeadSource, Props as _, Show as _, ShowCollection as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, ShowContainer as _, Trigger};
 use craft::ui::display::{Shade, Text};
 use craft::ui::list::{List, ListRow, RowEvent, StripeLook, TrailingFace, TrailingPart};
 use craft::ui::menu::{Menu, MenuItem};
@@ -207,7 +207,7 @@ fn panel_body(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         List::<u64>::new(tl!("Markers")).selection(Bind::bound(&mut state.selection)).automation_key("markers.list").show_items(ui, &source, &mut |_, icx| {
             let m = shown[icx.at];
             let name = display_title(m);
-            let mut line = clock.timecode(m.start);
+            let mut line = clock.format(m.start);
             if m.duration > filmcraft_time::Tick::ZERO {
                 line.push_str(&format!("  ({})", clock.duration(m.duration)));
             }
@@ -243,9 +243,9 @@ fn panel_body(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
             )
         });
     let response = out.response.clone();
-    for event in out.events {
+    for event in super::without_key_moves(&ctx, &out.shown, out.events) {
         match event {
-            CollectionEvent::Selection { change, by: LeadSource::Pointer, .. } => {
+            CollectionEvent::Selection { change, .. } => {
                 let key = match &change {
                     SelectionChange::Set(keys) => keys.last().copied(),
                     SelectionChange::Toggle(key) => Some(*key),

@@ -41,9 +41,6 @@ objc2-core-foundation = "0.3.2"
 objc2-core-media = "0.3.2"
 objc2-core-video = "0.3.2"
 objc2-video-toolbox = "0.3.2"
-# Files the system asks FilmCraft to open (`open_documents`; docs/adr/fork-0001-macos-open-documents.md).
-# MIT; already in the lockfile through the app's App Nap opt-out.
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSString", "NSURL"] }
 # display_color: tag the window's Metal layer with the colour space FilmCraft draws in
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSWindow", "NSView", "NSColorSpace", "objc2-quartz-core", "objc2-core-graphics"] }
@@ -62,6 +59,9 @@ windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Linux: libva (VA-API) is loaded at run time with libloading (ISC; already in the lockfile through
@@ -69,10 +69,21 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.8"
 
+[target.'cfg(all(target_os = "linux", target_pointer_width = "64"))'.dependencies]
+ash = "0.38"
+filmcraft-gpu = { workspace = true }
+pollster = "1"
+wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
 [dev-dependencies]
+# The VP8 encoder, for the real key frame the VA-API front end is tested with.
+craft-video = { workspace = true, features = ["vp8-encode"] }
 filmcraft-testkit = { workspace = true }
 tempfile = "3"
 filmcraft-media = { workspace = true }
 filmcraft-frame = { workspace = true }
 filmcraft-project = { workspace = true }
 filmcraft-render = { workspace = true }
+
+[target.'cfg(all(target_os = "linux", target_pointer_width = "64"))'.dev-dependencies]
+pollster = "1"

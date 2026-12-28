@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 
 use filmcraft_interchange::{ExportOptions, Format, ImportOptions};
 use filmcraft_media::{MediaError, SharedSource};
-use filmcraft_project::{BinId, ItemId, ItemKind, MediaRef};
+use filmcraft_project::{BinId, FileRecord, ItemId, ItemKind, MediaRef};
 
+use crate::media_pool::Identify;
 use crate::{EngineError, MediaPool, Result, Services, Session};
 
 /// File extensions of the interchange documents `file.import` reads (lower case). The Media
@@ -49,18 +50,23 @@ fn open_within(
     services: &Arc<dyn Services>,
     file: &str,
     wait: std::time::Duration,
-) -> Option<std::result::Result<SharedSource, MediaError>> {
+) -> Option<std::result::Result<(SharedSource, FileRecord), MediaError>> {
     let (pool, host, owned) = (media.clone(), services.clone(), file.to_string());
     let (tx, rx) = std::sync::mpsc::channel();
     let job = move || {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.open_file(&owned, &*host)))
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.open_file_recorded(&owned, &*host, Identify::IfReadable)))
             .unwrap_or_else(|_| Err(MediaError::Decode(format!("{owned}: the opener failed"))));
-        let _ = tx.send(r);
+        let _ = tx.send((r, filmcraft_media::pending::take()));
     };
     if std::thread::Builder::new().name("filmcraft-link-media".into()).spawn(job).is_err() {
-        return Some(media.open_file(file, &**services));
+        return Some(media.open_file_recorded(file, &**services, Identify::IfReadable));
     }
-    rx.recv_timeout(wait).ok()
+    let (opened, deferred) = rx.recv_timeout(wait).ok()?;
+    // the mark is per thread: a read deferred there is this caller's to retry
+    if deferred {
+        filmcraft_media::pending::mark();
+    }
+    Some(opened)
 }
 
 fn is_file_media(item: &filmcraft_project::ProjectItem) -> bool {
@@ -205,7 +211,7 @@ pub(crate) fn merge_within(s: &mut Session, path: &str, format: Format, parsed: 
     let deadline = web_time::Instant::now() + budget;
     // The media is linked inside the edit, not in one of its own per file: undo takes the whole
     // import back in one step, and a document with many files leaves the user's history alone.
-    let Linked { seqs, linked, offline, failed, deferred } = s.edit(&format!("Import {name}"), |proj, _| {
+    let Linked { seqs, linked, mut offline, failed, deferred } = s.edit(&format!("Import {name}"), |proj, _| {
         let seqs = filmcraft_interchange::merge_into(proj, fragment, bin);
         let new_media: Vec<(ItemId, String)> = proj
             .items
@@ -235,7 +241,9 @@ pub(crate) fn merge_within(s: &mut Session, path: &str, format: Format, parsed: 
             };
             let wait = deadline.saturating_duration_since(web_time::Instant::now());
             let opened = if wait.is_zero() { None } else { open_within(&media, &services, &file, wait) };
-            let src = match opened {
+            // Only a file that won't open is offline: one whose identity is still loading (the
+            // browser) is linked all the same, its identity unknown until the file is next read.
+            let (src, record) = match opened {
                 None => {
                     out.deferred.push(mpath);
                     continue;
@@ -245,7 +253,7 @@ pub(crate) fn merge_within(s: &mut Session, path: &str, format: Format, parsed: 
                     out.offline.push(mpath);
                     continue;
                 }
-                Some(Ok(src)) => src,
+                Some(Ok(opened)) => opened,
             };
             let info = src.info().clone();
             let rebase = (format == Format::Edl).then_some(info.start_timecode).flatten();
@@ -253,7 +261,8 @@ pub(crate) fn merge_within(s: &mut Session, path: &str, format: Format, parsed: 
             if let Some(m) = proj.item_mut(id).and_then(|i| i.as_media_mut()) {
                 m.info = info;
                 m.offline = false;
-                m.identity = crate::relink::identity_of(&*services, &file).ok();
+                m.identity = record.identity;
+                m.last_read = Some(record);
             }
             if let (Some(tc), Some(rate)) = (rebase, rate) {
                 filmcraft_interchange::rebase_source_timecode(proj, id, tc, rate);
@@ -267,9 +276,19 @@ pub(crate) fn merge_within(s: &mut Session, path: &str, format: Format, parsed: 
         proj.resolve_placed_auto_points(|seq| !before.contains(&seq), |source| !is_file_media(source) || out.linked.contains_key(&source.id));
         Ok(out)
     })?;
-    let linked_count = linked.len();
+    s.note_reads(&linked.keys().copied().collect::<Vec<_>>());
+    let mut linked_count = 0;
     for (id, (mpath, src)) in linked {
         s.media.insert_file(id, &mpath, src);
+        // A file whose picture FilmCraft can't show stays linked, so its sound plays, but its clips
+        // show the slate: it is reported with the files that do.
+        match s.media.offline_status(id) {
+            Some(why) => {
+                log::warn!("{mpath} shows no picture: {}", why.error);
+                offline.push(mpath);
+            }
+            None => linked_count += 1,
+        }
     }
     let mut report = report_json(&report);
     for (id, mpath, e) in failed {

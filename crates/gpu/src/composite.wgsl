@@ -223,12 +223,12 @@ fn coverage(p: vec2<f32>) -> f32 {
     return c.x * c.y;
 }
 
-// One texel of a Y'CbCr plane. Planes of more than 8 bits hold each code's two bytes (kind 3: low
+// One texel of a Y'CbCr plane. Planes of more than 8 bits hold each code's two bytes (kind 4: low
 // byte in red, high byte in green), put back together here: the code itself, exact, where a
 // half-float texel could only hold 11 of its bits.
 fn tap(t: texture_2d<f32>, i: vec2<i32>) -> f32 {
     let v = textureLoad(t, i, 0);
-    if kind_of() == 3u {
+    if kind_of() == 4u {
         return floor(v.r * 255.0 + 0.5) + floor(v.g * 255.0 + 0.5) * 256.0;
     }
     return v.r;
@@ -273,8 +273,17 @@ fn sample_repeat(p: vec2<f32>) -> vec4<f32> {
     let cs = u.p2.z;
     let yc = load1(tex0, p) * cs;
     let cp = p * u.src.zw / u.src.xy;
-    let cb = load1(tex1, cp) * cs;
-    let cr = load1(tex2, cp) * cs;
+    var cb = 0.0;
+    var cr = 0.0;
+    if kind == 3u {
+        // a decoder's own NV12 planes: both chroma samples in one texel
+        let chroma = load4(tex1, cp);
+        cb = chroma.r * cs;
+        cr = chroma.g * cs;
+    } else {
+        cb = load1(tex1, cp) * cs;
+        cr = load1(tex2, cp) * cs;
+    }
     let y = (yc - u.p1.x) / u.p1.y;
     let b = (cb - u.p1.z) / u.p1.w;
     let r = (cr - u.p1.z) / u.p1.w;

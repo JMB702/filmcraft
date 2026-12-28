@@ -3,7 +3,7 @@
 use craft::timeline::TrimKind as MonitorKind;
 use craft::timeline::ui::{DragEvent, TrimButton, TrimMonitor, TrimPicture, TrimSide};
 use egui::{Rect, TextureId, Vec2, vec2};
-use filmcraft_time::Tick;
+use filmcraft_time::{Tick, TimeDisplay};
 use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
@@ -85,7 +85,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let clock = seq.clock();
     // A gap's side is a black box of the sequence's frame, as production draws it.
     let frame = egui::vec2(seq.settings.width.max(1) as f32, seq.settings.height.max(1) as f32);
-    let tc = |side: &Value| side["time"].as_i64().map(|x| clock.timecode(Tick(x))).unwrap_or_else(|| "--:--:--:--".into());
+    // no time reads as dashes in the shape of the display's times
+    let missing = if clock.display == TimeDisplay::Timecode { "--:--:--:--" } else { "--" };
+    let tc = |side: &Value| side["time"].as_i64().map_or_else(|| missing.into(), |x| clock.format(Tick(x)));
     let counters = (
         tc(&info["outgoing"]).into(),
         shift_text(info["outShift"].as_i64().unwrap_or(0)).into(),

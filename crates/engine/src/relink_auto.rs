@@ -211,7 +211,7 @@ fn unverified_checks(m: &MediaClip, c: &mut Candidate) {
     if want.video.is_none() && !want.has_audio() {
         c.problems.push("the project records no stream properties for this clip, so it can't be confirmed automatically".into());
     }
-    if let (Some(size), Some(id)) = (want.file_size, c.identity)
+    if let (Some(size), Some(id)) = (want.file_size, c.identity())
         && size != id.size
     {
         c.problems.push(format!("file size differs ({} vs {size} bytes)", id.size));
@@ -275,7 +275,7 @@ pub enum Decision {
 }
 
 fn content(c: &Candidate) -> Option<MediaIdentity> {
-    c.identity
+    c.identity()
 }
 
 /// Decide one item from its candidates (see the module docs).

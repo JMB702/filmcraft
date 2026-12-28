@@ -5,9 +5,16 @@ use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::sections::Panel;
 
 use crate::FilmcraftApp;
+use crate::dock::{LayoutExt as _, PanelKind};
 
 /// Meter key of the recording input.
 pub(crate) const INPUT_METER: u64 = u64::MAX - 1;
+
+/// The bottom of the meters, in dBFS.
+const FLOOR_DB: f32 = -90.0;
+
+/// A channel at the bottom of its meter, with its peak line there too.
+pub(crate) const SILENT: ChannelLevel = ChannelLevel { level: FLOOR_DB, peak: Some(FLOOR_DB) };
 
 /// Updates meter sources and ballistics once per frame.
 pub(crate) fn step(app: &mut FilmcraftApp, ctx: &egui::Context, dt: f32) {
@@ -22,29 +29,30 @@ pub(crate) fn step(app: &mut FilmcraftApp, ctx: &egui::Context, dt: f32) {
     let (level_fall, peak_fall) = if live { (20.0, 6.0) } else { (360.0, 360.0) };
     let dt = dt.clamp(0.0, 0.1);
     for meter in app.meters.values_mut().flatten() {
-        meter.level = (meter.level - level_fall * dt).max(-90.0);
-        meter.peak = (meter.peak - peak_fall * dt).max(-90.0);
+        meter.level = (meter.level - level_fall * dt).max(FLOOR_DB);
+        meter.peak = meter.peak.map(|peak| (peak - peak_fall * dt).max(FLOOR_DB));
     }
     if live {
         for (strip, samples) in fresh {
             let meters = app.meters.entry(strip).or_default();
             if meters.len() != samples.len() {
-                *meters = vec![ChannelLevel { level: -90.0, peak: -90.0 }; samples.len()];
+                *meters = vec![SILENT; samples.len()];
             }
             for (meter, sample) in meters.iter_mut().zip(samples) {
                 let db = 20.0 * sample.max(1e-6).log10();
                 meter.level = meter.level.max(db);
-                meter.peak = meter.peak.max(db);
+                meter.peak = Some(meter.peak.map_or(db, |peak| peak.max(db)));
             }
         }
     }
     if let Some(hold) = &app.holds.meters {
         for (strip, channels) in &hold.levels {
-            app.meters.insert(*strip, channels.iter().map(|l| ChannelLevel { level: l[0], peak: l[1] }).collect());
+            app.meters.insert(*strip, channels.iter().map(|l| ChannelLevel { level: l[0], peak: Some(l[1]) }).collect());
         }
     }
     // repaint while the meters still move: live, or a strip the hold does not pin is above the floor (#1062)
-    let moving = |m: &ChannelLevel| (m.level.is_finite() && m.level > -90.0) || (m.peak.is_finite() && m.peak > -90.0);
+    let above_floor = |db: f32| db.is_finite() && db > FLOOR_DB;
+    let moving = |m: &ChannelLevel| above_floor(m.level) || m.peak.is_some_and(above_floor);
     let held = app.holds.meters.as_ref();
     if live || app.meters.iter().any(|(strip, channels)| !held.is_some_and(|h| h.levels.contains_key(strip)) && channels.iter().any(moving)) {
         ctx.request_repaint();
@@ -60,6 +68,12 @@ pub(crate) fn levels(app: &FilmcraftApp, strip: u64) -> &[ChannelLevel] {
 /// (consecutive, non-overlapping blocks, so gating and integration are correct). Seeks reset it.
 pub(crate) fn feed_loudness(app: &mut FilmcraftApp) {
     if !app.playback.playing {
+        return;
+    }
+    // Nobody reads the loudness while the Audio Meters panel is not in front: skip the re-mix on the UI
+    // thread, and drop the meter so its next reading starts fresh instead of integrating across the gap (#5807).
+    if !app.ui.dock.is_visible(PanelKind::AudioMeters) {
+        app.loudness = None;
         return;
     }
     let Some(seq) = app.session.active_sequence() else { return };
@@ -98,8 +112,7 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         filmcraft_audio_dsp::channels::Layout::from_channels(nch).names().iter().map(|name| (*name).into()).collect();
     // One bar per channel of the current Mix: levels cached at another width (a stereo pass before a
     // switch to 5.1) are cut or padded with silence.
-    let silent = ChannelLevel { level: -90.0, peak: -90.0 };
-    let channels: Vec<ChannelLevel> = levels(app, filmcraft_render::mixer::MASTER.0).iter().copied().chain(std::iter::repeat(silent)).take(nch).collect();
+    let channels: Vec<ChannelLevel> = levels(app, filmcraft_render::mixer::MASTER.0).iter().copied().chain(std::iter::repeat(SILENT)).take(nch).collect();
     let held = app.holds.meters.as_ref().and_then(|hold| hold.loudness);
     let (momentary, short_term, integrated, true_peak) = held.map_or_else(
         || {
@@ -119,4 +132,59 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
             .sizing(craft::ui::contract::Sizing::Fill)
             .show(ui);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use serde_json::json;
+
+    /// The playing demo project with the Audio Meters shown.
+    fn playing() -> Harness<'static, FilmcraftApp> {
+        let mut session = filmcraft_engine::Session::default();
+        session.execute("file.openDemoProject", json!({})).unwrap();
+        let mut harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).with_step_dt(1.0 / 60.0).build_eframe(move |cc| {
+            crate::framework::install_headless(&cc.egui_ctx);
+            FilmcraftApp::new(session, &cc.egui_ctx)
+        });
+        harness.step();
+        assert!(harness.state().ui.dock.is_visible(PanelKind::AudioMeters), "the default layout shows the meters");
+        harness.state_mut().play(1.0);
+        harness
+    }
+
+    fn frames(harness: &mut Harness<'static, FilmcraftApp>, n: usize) {
+        for _ in 0..n {
+            harness.step();
+        }
+    }
+
+    /// The position the loudness meter has been fed up to, if it exists.
+    fn fed_to(harness: &Harness<'static, FilmcraftApp>) -> Option<i64> {
+        harness.state().loudness.as_ref().map(|l| l.1)
+    }
+
+    /// With the meters closed, playing re-mixes nothing for the loudness readout; opening them feeds it again
+    /// from the playhead, with a fresh meter.
+    #[test]
+    fn closed_meters_are_not_fed_and_start_fresh_when_shown() {
+        let mut harness = playing();
+        frames(&mut harness, 12);
+        let shown = fed_to(&harness).expect("the shown meters are fed while playing");
+        assert!(harness.state().playback.playing);
+
+        harness.state_mut().apply_dock(craft::behavior::dock::Action::close(PanelKind::AudioMeters)).unwrap();
+        frames(&mut harness, 12);
+        assert!(harness.state().playback.playing, "playback goes on");
+        assert!(!harness.state().ui.dock.is_visible(PanelKind::AudioMeters));
+        assert!(fed_to(&harness).is_none(), "nothing is mixed for a loudness nobody sees");
+
+        harness.state_mut().show_panel(PanelKind::AudioMeters);
+        frames(&mut harness, 12);
+        let again = fed_to(&harness).expect("the reopened meters are fed again");
+        assert!(again > shown, "the new reading follows the playhead: {again} after {shown}");
+        let sr = i64::from(harness.state().session.active_sequence().expect("sequence").settings.sample_rate);
+        assert!(again <= harness.state().session.playhead().to_units_floor(sr), "no catch-up past the playhead");
+    }
 }

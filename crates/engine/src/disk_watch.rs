@@ -28,7 +28,7 @@ use crate::{EngineError, Result, Session};
 pub struct DiskStamp {
     pub len: u64,
     /// Modification time in nanoseconds since the Unix epoch, when the host reports one.
-    pub modified: Option<u128>,
+    pub modified: Option<i128>,
     /// A hash of the bytes (not a security measure: it tells our own write from another one).
     pub hash: u64,
 }
@@ -37,11 +37,11 @@ impl DiskStamp {
     /// A base that matches no file: the next check reports any existing file as changed.
     const UNKNOWN: DiskStamp = DiskStamp { len: u64::MAX, modified: None, hash: 0 };
 
-    fn of(stat: (u64, Option<u128>), bytes: &[u8]) -> Self {
+    fn of(stat: (u64, Option<i128>), bytes: &[u8]) -> Self {
         Self { len: stat.0, modified: stat.1, hash: hash_bytes(bytes) }
     }
 
-    fn same_stat(&self, stat: (u64, Option<u128>)) -> bool {
+    fn same_stat(&self, stat: (u64, Option<i128>)) -> bool {
         self.modified.is_some() && (self.len, self.modified) == stat
     }
 
@@ -103,18 +103,22 @@ impl DiskState {
     }
 }
 
-fn stat(s: &Session, path: &str) -> std::io::Result<(u64, Option<u128>)> {
-    s.services.file_stamp(path)
+fn stat(s: &Session, path: &str) -> std::io::Result<(u64, Option<i128>)> {
+    // a host without modification times (the browser) has no stamp: every check then reads the file
+    match s.services.file_stamp(path)? {
+        Some(st) => Ok((st.size, Some(st.modified))),
+        None => s.services.file_size(path).map(|n| (n, None)),
+    }
 }
 
 /// Before reading `path` to open it: its size and time, taken first so a write that lands while
 /// it is read shows as a change at the next check rather than being taken for what was read.
-pub(crate) fn before_read(s: &Session, path: &str) -> Option<(u64, Option<u128>)> {
+pub(crate) fn before_read(s: &Session, path: &str) -> Option<(u64, Option<i128>)> {
     stat(s, path).ok()
 }
 
 /// `path` was opened from `bytes` (`stat` from [`before_read`]).
-pub(crate) fn loaded(s: &mut Session, stat: Option<(u64, Option<u128>)>, bytes: &[u8]) {
+pub(crate) fn loaded(s: &mut Session, stat: Option<(u64, Option<i128>)>, bytes: &[u8]) {
     s.disk.base = stat.map(|st| DiskStamp::of(st, bytes));
     s.disk.accepted = None;
     s.disk.conflict = None;
@@ -145,7 +149,7 @@ pub(crate) fn recovered(s: &mut Session, path: Option<&str>, saved_unix: i64) {
     forget(s);
     let Some(path) = path else { return };
     let Ok(st) = stat(s, path) else { return };
-    let newer = st.1.is_none_or(|ns| ns / 1_000_000_000 > u128::try_from(saved_unix.max(0)).unwrap_or(0));
+    let newer = st.1.is_none_or(|ns| ns.div_euclid(1_000_000_000) > i128::from(saved_unix.max(0)));
     if newer {
         s.disk.base = Some(DiskStamp::UNKNOWN);
     } else if let Ok(bytes) = s.services.read_file(path) {
@@ -256,15 +260,12 @@ impl AutosaveGuard {
     /// Called by the worker after it wrote `bytes` to `path`.
     pub fn wrote(&self, path: &str, bytes: &[u8]) {
         if let Self::Expect { own_write, .. } = self {
-            let st = std::fs::metadata(path).map(|m| (m.len(), m.modified().ok().and_then(nanos))).unwrap_or((bytes.len() as u64, None));
+            let st = std::fs::metadata(path)
+                .map(|m| (m.len(), m.modified().ok().map(|t| filmcraft_project::FileStamp::new(m.len(), t).modified)))
+                .unwrap_or((bytes.len() as u64, None));
             *own_write.lock().unwrap_or_else(PoisonError::into_inner) = Some((path.to_string(), DiskStamp::of(st, bytes)));
         }
     }
-}
-
-/// A modification time as nanoseconds since the Unix epoch.
-pub fn nanos(t: std::time::SystemTime) -> Option<u128> {
-    t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos())
 }
 
 /// `<folder>/<name> (my changes YYYY-MM-DD HHMMSS).fcproj`, numbered if that exists.
@@ -320,7 +321,7 @@ fn group_end(s: &mut Session, id: u64, label: &str) -> Value {
         // a newer group replaced this one: leave both runs' steps as they are
         return json!({"grouped": 0, "reason": "another group started meanwhile"});
     }
-    let Some(i) = s.history.undo.iter().rposition(|(_, p, _)| Arc::ptr_eq(p, &before)) else {
+    let Some(i) = s.history.undo.iter().rposition(|(_, p, ..)| Arc::ptr_eq(p, &before)) else {
         return json!({"grouped": 0, "reason": if Arc::ptr_eq(&s.project, &before) { "nothing changed" } else { "the steps are no longer in the undo history" }});
     };
     let n = s.history.undo.len() - i;

@@ -71,6 +71,12 @@ fn shortcuts_run_after_a_click_on_a_control() {
         click(&mut h, rect.center());
         assert!(h.ctx.memory(|m| m.focused()).is_some(), "the click on {what} focused it");
         shortcuts_act(&mut h, what);
+        if what == "a track header" {
+            key(&mut h, Key::Home, Modifiers::NONE);
+            let start = h.state().session.playhead();
+            key(&mut h, Key::ArrowDown, Modifiers::NONE);
+            assert!(h.state().session.playhead() > start, "Down goes to the next edit point after a click on {what}");
+        }
     }
 }
 

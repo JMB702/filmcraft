@@ -80,10 +80,13 @@ impl Rig {
                 bitrate: None,
                 hdr: None,
                 color_assumed: None,
+                dolby_vision: None,
+                dolby_vision_switches: Default::default(),
             }),
             audio_streams: Vec::new(),
             container: "MP4".into(),
             start_timecode: None,
+            drop_frame_timecode: false,
             file_size: None,
         };
         let id = self.p.add_item(
@@ -99,6 +102,8 @@ impl Rig {
                 offline: false,
                 proxy: None,
                 identity: None,
+                last_read: None,
+                proxy_made_from: None,
             })),
             None,
         );

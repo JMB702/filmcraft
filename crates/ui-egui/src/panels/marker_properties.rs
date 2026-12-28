@@ -47,7 +47,7 @@ impl Owner {
         match self {
             Self::Sequence(_) => {
                 let q = app.session.project.sequence(id)?;
-                Some((tlf!("Sequence: {name}", name = &item.name), q.clock().with_display(filmcraft_time::TimeDisplay::Timecode), q.markers.clone()))
+                Some((tlf!("Sequence: {name}", name = &item.name), q.clock(), q.markers.clone()))
             }
             Self::Source(_) => {
                 let v = filmcraft_engine::clip_ops::source_view(&app.session, id)?;
@@ -60,7 +60,7 @@ impl Owner {
                     .unwrap_or_else(|| filmcraft_project::TimeClock::plain(v.rate, false));
                 Some((
                     if v.media != id { tlf!("Source: {name} (shared source markers)", name = &item.name) } else { tlf!("Source: {name}", name = &item.name) },
-                    clock.with_display(filmcraft_time::TimeDisplay::Timecode),
+                    clock.with_display(super::time_display::current(app)),
                     v.markers,
                 ))
             }

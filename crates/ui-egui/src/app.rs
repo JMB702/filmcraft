@@ -9,6 +9,7 @@ pub(crate) mod disk_watch;
 mod files;
 mod frame;
 mod gpu;
+pub(crate) mod gpu_scopes;
 mod input;
 mod keys;
 pub(crate) mod occlusion;
@@ -52,8 +53,11 @@ impl FilmcraftApp {
             session,
             script_practice: None,
             fired: Vec::new(),
+            cut_chords: [false; 2],
             edit_marks: Default::default(),
+            key_moves: Default::default(),
             line_grabs: Default::default(),
+            volumes_drag: None,
             corner_drag: None,
             holds: Default::default(),
             pending_relink: None,
@@ -67,6 +71,8 @@ impl FilmcraftApp {
             focus_by_pointer: true,
             shortcut_keys_down: Vec::new(),
             shortcut_text_due: false,
+            control_drag: None,
+            control_drag_withdrawn: false,
             #[cfg(not(target_arch = "wasm32"))]
             control_listener: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -74,6 +80,9 @@ impl FilmcraftApp {
             menu_bar: Default::default(),
             native_menu: None,
             intake: None,
+            os_requests: None,
+            os_files: Default::default(),
+            quit_frame: None,
             color_panel: Default::default(),
             color_panel_slot: None,
             hosted_color_panel: Default::default(),
@@ -81,6 +90,7 @@ impl FilmcraftApp {
             history_prompt: None,
             forms: Default::default(),
             mask_pen: None,
+            second_press: None,
             eyedropper: Default::default(),
             graphics_tools: Default::default(),
             theme,
@@ -104,6 +114,7 @@ impl FilmcraftApp {
             scrub_sequence: None,
             scrub: Default::default(),
             dialog: None,
+            system_info: None,
             updates_rt: Default::default(),
             native_dialog: None,
             textures: HashMap::new(),
@@ -124,6 +135,7 @@ impl FilmcraftApp {
             dock_key_focus: None,
             dock_frame_input: false,
             dock_last_frame_input: false,
+            dock_forwarded_keys_frame: None,
             control_input_only: false,
             engine_call: false,
             native_window_focused: None,
@@ -143,20 +155,27 @@ impl FilmcraftApp {
             monitor_inexact: false,
             monitor_asked: HashMap::new(),
             program_shown: None,
+            program_plan_requested: None,
             ui_error: None,
             graphics_notice: None,
             notice: None,
+            shortcuts_notice: None,
             panic_next_frame: false,
             quit_confirmed: false,
             fonts_ready: false,
             font_source: appearance::FontSource::default(),
+            pending_web_font: None,
+            web_font_request_id: 0,
             timeline_view_of: None,
             window_files: Vec::new(),
             timeline_view_last: None,
+            timeline_setup: None,
+            timeline_setup_unsaved: false,
             fps: 60.0,
             last_time: 0.0,
             tl: Default::default(),
             meters: Default::default(),
+            media_search: Default::default(),
             transcript_cache: Default::default(),
             gpu: None,
             watched_render: None,
@@ -226,9 +245,28 @@ impl FilmcraftApp {
         self
     }
 
+    /// Completes the web font request `id` that `apply_language` made, with the bytes the host
+    /// fetched or the failure. The current request installs the font and applies its language; a
+    /// request a later choice superseded is ignored. A font that fails the check leaves the
+    /// language as it was and says so in the status line; choosing the language again retries.
+    pub fn complete_web_font(&mut self, ctx: &egui::Context, id: u64, fetched: Result<Vec<u8>, String>) {
+        let Some(pending) = self.pending_web_font.take_if(|p| p.id == id) else { return };
+        match fetched.and_then(|bytes| self.font_source.set_web_chinese(bytes)) {
+            Ok(()) => i18n::apply_language(self, ctx, &pending.code),
+            Err(_) => self.ui.status = tl!("Could not load the language font. Please try again.").into(),
+        }
+        ctx.request_repaint();
+    }
+
     /// Forward browser picks and drops to the window's file intake.
     pub fn with_intake(mut self, sender: craft::platform::open::IntakeSender) -> Self {
         self.intake = Some(sender);
+        self
+    }
+
+    /// Act on what the OS asks of the app from outside: files to open and Quit.
+    pub fn with_os_requests(mut self, intake: std::rc::Rc<craft::platform::open::FileIntake>) -> Self {
+        self.os_requests = Some(intake);
         self
     }
 
@@ -378,10 +416,6 @@ impl FilmcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.tick_auto_relink(ctx, now);
         self.tick_project_path();
-        let opened = self.hooks.opened_documents.as_mut().map(|take| take()).unwrap_or_default();
-        if !opened.is_empty() {
-            self.open_documents(ctx, opened);
-        }
         #[cfg(not(target_arch = "wasm32"))]
         self.tick_disk_watch(ctx, now);
         #[cfg(not(target_arch = "wasm32"))]
@@ -434,6 +468,13 @@ impl FilmcraftApp {
         self.ui_clock = self.ui_clock.max(ctx.input(|i| i.time));
         // a native file dialog's answer first, so the panels draw what it chose (#260)
         self.poll_native_dialog(ctx);
+        // A monitor sets its scrub flag only while it paints a picture. Drop it once the drag has
+        // ended, so a monitor that stopped painting (hidden, no picture) cannot hold thumbnails back.
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            for monitor in &mut self.ui.monitors {
+                monitor.editing_picture = false;
+            }
+        }
         self.logic_theme(ctx);
         let (now, dt) = self.logic_clock(ctx);
         panels::meters::step(self, ctx, dt);
@@ -444,6 +485,7 @@ impl FilmcraftApp {
         self.handle_shortcuts(ctx);
         self.logic_background(ctx, now);
         self.logic_session_events(ctx);
+        self.logic_os_requests(ctx);
         self.advance_playback(ctx);
         // Help's example plays in its private monitor while that shows in Source.
         if panels::script::with_example_monitor(self, |preview| preview.advance_source_playback(ctx)).is_none() {
@@ -480,8 +522,10 @@ impl FilmcraftApp {
             // Setup and fresh-input handling happen where `RawInput::events` are available. Pass 1+
             // has no new events and must not re-run a click, shortcut or drop.
             self.apply_prefs(&ctx);
+            self.keep_timeline_setup(ctx.input(|i| i.pointer.any_down()), false);
             self.sync_timeline_view();
             self.ui.script.sync_project(&self.session.project_instance, &self.session.state.script_tabs);
+            self.ui.project_panel.sync_project(&self.session.project_instance);
             panels::metadata::follow_selection(self, &ctx);
             self.handle_drops(&ctx);
             menu_model::sync(self, &ctx);
@@ -518,8 +562,10 @@ impl FilmcraftApp {
         // Only the web renders queued frames in the UI pass (`pump`): poll for them there. Native
         // workers wake the UI when a frame is done, so a backlog (thumbnails after launch, slow
         // effects) doesn't run empty passes at 60 Hz beside them (#1142, #1606).
-        if cfg!(target_arch = "wasm32") && self.frames.queue_len() > 0 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        if cfg!(target_arch = "wasm32")
+            && let Some(delay) = self.frames.pump_delay()
+        {
+            ctx.request_repaint_after(delay);
         }
         // Answers the input waiters and issues the screenshots of the pass.
         self.control_after_pass(&ctx);
@@ -534,6 +580,7 @@ impl eframe::App for FilmcraftApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         crate::framework::before_input(ctx, self);
         self.shortcuts_first(ctx, raw_input);
+        self.cut_chords = [self.cut_chords[1], keys::is_cut_chord(&raw_input.events)];
         self.native_window_focused = Some(raw_input.focused);
         // Only the person's own input proves the window is seen: a control client's is not here yet.
         let used = !self.control_input_only && occlusion::used(&raw_input.events);
@@ -554,6 +601,7 @@ impl eframe::App for FilmcraftApp {
     fn on_exit(&mut self) {
         self.cancel_control();
         self.remember_layout();
+        self.keep_timeline_setup(false, true);
         // Flush the recovery journal and stop the auto-save worker; a session with nothing unsaved
         // removes its journal, one with unsaved changes keeps it for the next launch.
         self.session.shutdown();

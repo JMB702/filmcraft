@@ -79,6 +79,7 @@ pub fn row_text(app: &FilmcraftApp, row: &TimecodeRow) -> TimecodeShown {
     let (a, b) = (v.marks.0.unwrap_or(v.span.0), marked_end(v.marks.1, v.clock.rate).unwrap_or(v.span.1));
     let value = match row.mode {
         TcMode::Current => v.clock.format(v.t),
+        // the media's own timecode, counted as the media counts it (drop-frame when it does)
         TcMode::Media => v.media.map_or_else(|| "--:--:--:--".into(), |(t, clock)| clock.format(t)),
         TcMode::Duration => v.clock.duration(v.dur),
         TcMode::InOut => v.clock.duration((b - a).max(Tick::ZERO)),

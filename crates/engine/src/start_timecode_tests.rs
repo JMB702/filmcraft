@@ -135,7 +135,7 @@ fn drop_frame_clip_timecode_round_trips() {
     assert!(m.timecode_drop_frame());
     // Media Start / End and the item clock show it drop-frame
     assert_eq!(m.clock().timecode(Tick::ZERO), "19;13;05;27");
-    let fields = crate::panels::metadata_fields(&s.project, id);
+    let fields = crate::panels::metadata_fields(&s.project, id, String::from);
     let start = fields.iter().find(|f| f.name == "Media Start").unwrap();
     assert_eq!(start.value, "19;13;05;27");
     // the flag alone keeps the frame count (the moment) and changes how it reads

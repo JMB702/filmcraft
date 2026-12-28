@@ -874,6 +874,8 @@ pub struct Pending {
     pub done: Arc<AtomicBool>,
     /// `Session::document_epoch` when the job started.
     pub epoch: u64,
+    /// What each clip was when the job started: one changed since keeps what it has.
+    pub(crate) bases: Vec<(ItemId, crate::transcript::Basis)>,
 }
 
 fn outcome_json(o: &Outcome, skipped: &[Value]) -> Value {
@@ -901,17 +903,25 @@ fn outcome_json(o: &Outcome, skipped: &[Value]) -> Value {
 /// Apply finished jobs (one undo step each) and drop stopped ones. Called once per UI frame from
 /// [`Session::poll_persistence`], by `jobs.list` and after synchronous runs.
 pub fn poll(s: &mut Session) {
+    // a dynamic trim re-applies the project from before it, which would drop a transcript stored
+    // now: results wait until the trim is committed or cancelled (as [`crate::transcript::poll`])
+    if s.trim_play.dynamic.is_some() {
+        return;
+    }
     let mut i = 0;
-    while i < s.transcribe_jobs.len() {
-        let job_id = s.transcribe_jobs[i].job;
+    while i < s.speech_jobs.len() {
+        let job_id = s.speech_jobs[i].job;
         let job = s.jobs.iter().find(|j| j.id == job_id).cloned();
-        // the worker panicked: guard_job already finished the job with an error
-        let failed = job.as_ref().is_none_or(|j| j.progress.finished.load(Ordering::Relaxed));
-        if !s.transcribe_jobs[i].done.load(Ordering::Acquire) && !failed {
+        // finished is read first: the worker sets it after `done`, so a run seen finished without `done` panicked
+        // (guard_job already finished the job with an error)
+        let finished = job.as_ref().is_none_or(|j| j.progress.finished.load(Ordering::Acquire));
+        let done = s.speech_jobs[i].done.load(Ordering::Acquire);
+        let failed = finished && !done;
+        if !done && !failed {
             i += 1;
             continue;
         }
-        let pj = s.transcribe_jobs.remove(i);
+        let pj = s.speech_jobs.remove(i);
         let Some(job) = job else { continue };
         let finish = |r: std::result::Result<filmcraft_export::Report, String>, status: String| {
             *lock(&job.progress.status) = status;
@@ -931,6 +941,11 @@ pub fn poll(s: &mut Session) {
                 }
                 finish(Err(e.clone()), e);
             }
+            // the recogniser may have finished just as Cancel was pressed
+            Some(Ok(_)) if job.progress.cancel.load(Ordering::Relaxed) => {
+                let m = "stopped: nothing was stored".to_string();
+                finish(Err(m.clone()), m);
+            }
             Some(Ok(_)) if pj.epoch != s.document_epoch => {
                 let m = "the project was replaced; nothing was changed".to_string();
                 s.error_toast(CMD, format!("Transcription: {m}"));
@@ -938,7 +953,7 @@ pub fn poll(s: &mut Session) {
             }
             Some(Ok(o)) => {
                 let report = outcome_json(&o, &skipped);
-                match apply(s, o) {
+                match apply(s, o, &pj.bases) {
                     Ok(summary) => {
                         s.toast(summary.clone());
                         remember_report(s, pj.job, report);
@@ -967,7 +982,16 @@ pub fn report_of(s: &Session, job: u64) -> Option<&Value> {
     s.transcribe_reports.iter().rev().find(|(j, _)| *j == job).map(|(_, r)| r)
 }
 
-fn apply(s: &mut Session, o: Outcome) -> Result<String> {
+/// Store the transcripts as one undo step. Clips deleted or changed since the job started (new
+/// footage, a transcript set meanwhile) are left as they are, and with none left there is no step.
+fn apply(s: &mut Session, mut o: Outcome, bases: &[(ItemId, crate::transcript::Basis)]) -> Result<String> {
+    let made = o.units.len();
+    o.units.retain(|u| crate::transcript::unchanged(s, u.item, bases));
+    let left_out = made - o.units.len();
+    let kept_note = format!("{left_out} deleted or changed meanwhile were left as they are");
+    if made > 0 && o.units.is_empty() {
+        return Ok(format!("Nothing was stored: {kept_note}"));
+    }
     let n_items = o.units.len();
     let n_words: usize = o.units.iter().map(|u| u.transcript.words.len()).sum();
     let n_speakers = o.speakers.len();
@@ -989,6 +1013,9 @@ fn apply(s: &mut Session, o: Outcome) -> Result<String> {
     let mut m = format!("Transcribed {}: {}", plural(n_items, "clip"), plural(n_words, "word"));
     if n_speakers > 0 {
         m.push_str(&format!(", {}", plural(n_speakers, "speaker")));
+    }
+    if left_out > 0 {
+        m.push_str(&format!("; {kept_note}"));
     }
     Ok(m)
 }
@@ -1082,7 +1109,7 @@ fn thread_cap() -> usize {
 }
 
 pub(crate) fn generate(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(j) = s.transcribe_jobs.first() {
+    if let Some(j) = s.speech_jobs.first() {
         return Err(EngineError::Other(format!("a transcription is already running (job {}); wait for it or transcript.cancel", j.job)));
     }
     let ma = &s.prefs.media_analysis;
@@ -1122,6 +1149,14 @@ pub(crate) fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         Model::Load(id) => id.clone(),
     };
     let items: Vec<ItemId> = plan.units.iter().map(|u| u.item).collect();
+    let bases = items.iter().map(|i| (*i, crate::transcript::basis(s, *i))).collect();
+    // clips whose audio could not be read, said as the direct path says them
+    let errors: Vec<String> = plan
+        .skipped
+        .iter()
+        .filter(|v| v["reason"] == "offline" || v["reason"] == "still loading")
+        .map(|v| format!("{}: {}", v["name"].as_str().unwrap_or(""), v["reason"].as_str().unwrap_or("")))
+        .collect();
     let audio_seconds: f64 = plan.units.iter().map(Unit::seconds).sum();
     let id = s.jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
     let label = format!("Transcribe ({} clip{})", items.len(), if items.len() == 1 { "" } else { "s" });
@@ -1143,13 +1178,15 @@ pub(crate) fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         };
         *lock(&out) = Some(r);
         fin.store(true, Ordering::Release);
+        // the work is over; [`poll`] stores the result
+        prog.finished.store(true, Ordering::Release);
     };
     let body = crate::export_tools::guard_job(job.progress.clone(), job.result.clone(), body);
     s.jobs.push(job);
     s.transcribe_skipped.insert(id, plan.skipped.clone());
-    s.transcribe_jobs.push(Pending { job: id, items: items.clone(), engine: engine_name.clone(), outcome, done, epoch: s.document_epoch });
+    s.speech_jobs.push(Pending { job: id, items: items.clone(), engine: engine_name.clone(), outcome, done, epoch: s.document_epoch, bases });
     let names: Vec<Value> = items.iter().map(|i| json!({"item": i.0, "name": s.project.item(*i).map(|x| x.name.clone()).unwrap_or_default()})).collect();
-    let mut reply = json!({"job": id, "items": names, "scope": plan.scope, "engine": engine_name, "audioSeconds": audio_seconds, "skipped": plan.skipped});
+    let mut reply = json!({"job": id, "items": names, "scope": plan.scope, "engine": engine_name, "audioSeconds": audio_seconds, "skipped": plan.skipped, "errors": errors});
     if wait {
         body();
         poll(s);
@@ -1173,7 +1210,7 @@ pub(crate) fn generate(s: &mut Session, p: &Value) -> Result<Value> {
 /// `transcript.jobs`: running and recent transcription jobs.
 pub(crate) fn jobs(s: &mut Session, _: &Value) -> Result<Value> {
     poll(s);
-    let running: Vec<u64> = s.transcribe_jobs.iter().map(|j| j.job).collect();
+    let running: Vec<u64> = s.speech_jobs.iter().map(|j| j.job).collect();
     let reported: Vec<u64> = s.transcribe_reports.iter().map(|r| r.0).collect();
     let list: Vec<Value> = s
         .jobs
@@ -1181,7 +1218,7 @@ pub(crate) fn jobs(s: &mut Session, _: &Value) -> Result<Value> {
         .filter(|j| running.contains(&j.id) || reported.contains(&j.id) || j.label.starts_with("Transcribe ("))
         .map(|j| {
             let mut v = crate::export_tools::job_json(s, j);
-            if let Some(p) = s.transcribe_jobs.iter().find(|x| x.job == j.id) {
+            if let Some(p) = s.speech_jobs.iter().find(|x| x.job == j.id) {
                 v["items"] = json!(p.items.iter().map(|i| i.0).collect::<Vec<_>>());
                 v["engine"] = json!(p.engine);
             }
@@ -1195,7 +1232,7 @@ pub(crate) fn jobs(s: &mut Session, _: &Value) -> Result<Value> {
 /// the project changes.
 pub(crate) fn cancel(s: &mut Session, p: &Value) -> Result<Value> {
     let want = u64_p(p, "job");
-    let ids: Vec<u64> = s.transcribe_jobs.iter().map(|j| j.job).filter(|j| want.is_none_or(|w| w == *j)).collect();
+    let ids: Vec<u64> = s.speech_jobs.iter().map(|j| j.job).filter(|j| want.is_none_or(|w| w == *j)).collect();
     if ids.is_empty() {
         return Err(EngineError::Other(match want {
             Some(j) => format!("job {j} is not a running transcription"),

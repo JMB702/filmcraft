@@ -162,7 +162,7 @@ impl MediaClip {
     /// Whether the clip's timecode counts in drop-frame (Modify ▸ Timecode, or the file's own
     /// timecode track). Rates without drop-frame counting never do.
     pub fn timecode_drop_frame(&self) -> bool {
-        self.interpret.timecode_drop_frame.unwrap_or(false) && self.frame_rate().supports_drop_frame()
+        self.interpret.timecode_drop_frame.unwrap_or(self.info.drop_frame_timecode) && self.frame_rate().supports_drop_frame()
     }
 
     /// The clip's media time shown as its source timecode (media start + time).
