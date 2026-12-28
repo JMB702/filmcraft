@@ -4,7 +4,7 @@
 //! own. Only hashes of the code and the keys are on disk. A paired phone sees every live share, so
 //! it can list new versions by itself; a browser with one link still sees only that link's share.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use serde::{Deserialize, Serialize};
@@ -278,6 +278,16 @@ pub fn announced(d: &ReviewDir) -> Option<BTreeMap<String, u32>> {
 
 pub fn save_announced(d: &ReviewDir, v: &BTreeMap<String, u32>) -> io::Result<()> {
     save(d, "announced.json", v)
+}
+
+/// The shares whose comments the phones were told about (`commented.json`). `None`: no list yet, so
+/// the comments there now are not news.
+pub fn commented(d: &ReviewDir) -> Option<BTreeSet<String>> {
+    read_json(&d.root().join("commented.json")).ok()
+}
+
+pub fn save_commented(d: &ReviewDir, v: &BTreeSet<String>) -> io::Result<()> {
+    save(d, "commented.json", v)
 }
 
 #[cfg(test)]

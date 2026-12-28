@@ -59,8 +59,8 @@ trims when markers ripple; one whose marker is gone keeps its frame, inside the 
 ## The phone app
 
 FilmCraft Review is an iPhone app of its own (a separate repository). A paired phone lists every
-live review, gets a notification when a cut is ready, downloads the video and drops the one it
-replaces.
+live review, gets a notification when a cut is ready and when someone else first comments on it,
+downloads the video and drops the one it replaces.
 
 - **Pairing.** File ▸ Pair a Phone for Review… (`review.pairPhone`) copies a link that works once,
   for a day. Opened on the phone it hands the app a code, which the server swaps for a key of the
@@ -80,6 +80,10 @@ replaces.
   itself works too: `share.json` has to come last, after the files. The text is the share's
   `message`, or how many notes are done. A cut older than 12 hours is not announced, a failed
   send is tried again after a minute, and a phone Apple no longer knows loses its address.
+- **Comments.** The first comment somebody else makes on a review is announced too, with its text.
+  That is the only one for that link: later comments, by anyone, and those on an updated cut stay
+  quiet; a new version has a link of its own. The phones belong to this Mac's owner, so a comment
+  signed with the first or full name of the macOS account is not announced.
 - **Apple's key.** Notifications need an APNs key for the app's bundle id, in the Keychain item
   `FilmCraft Review notifications key`: base64 of `{"keyId", "teamId", "topic", "p8"}`. Without it
   the app works, but only finds new cuts when it is opened. The request goes out through the
@@ -119,6 +123,7 @@ Under `<data dir>/Review/` (folders 0700, files 0600):
 | `phones.json`, `pairing.json` | the paired phones (keys only as SHA-256 hashes); the open pairing code |
 | `phones.lock` | held while FilmCraft or the server changes the two files above |
 | `announced.json` | the last revision of each share the phones were told about |
+| `commented.json` | the shares whose first comment the phones were told about |
 | `shares/<id>/share.json` | the share: token, project path, sequence id, frame rate, start timecode, range, expiry, revoked |
 | `shares/<id>/events.jsonl` | the comment log (append-only, fsync before the reply) |
 | `shares/<id>/applied.json` | ids of the events this machine's app has applied |
@@ -293,7 +298,7 @@ run.
   server end to end (only a live token opens a share, a comment is on disk before the reply,
   hostile comments, rate limits, edit and delete by the writing device only, done and not done by
   anyone with the link, a resubmitted cut with the old comments, one server per port), pairing and
-  what only a paired phone may see, versions of one edit, and notifications (each cut once, retries,
+  what only a paired phone may see, versions of one edit, and notifications (each cut once, one for the comments on a share, retries,
   the signed token) against a stand-in for Apple.
 - `cargo test -p filmcraft-engine review_tests`: a comment becomes one undoable marker at its exact
   tick; comments wait for their project; edits and deletes follow; hostile frames and missing

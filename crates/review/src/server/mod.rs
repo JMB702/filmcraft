@@ -324,9 +324,9 @@ fn idle_watch(state: Arc<State>, addr: SocketAddr, idle: Duration) {
     }
 }
 
-/// Announce new cuts to the paired phones until the server stops.
+/// Announce new cuts, and first comments on them, to the paired phones until the server stops.
 fn announce(state: &State) {
-    let mut a = push::Announcer::new(push::Apple::default());
+    let mut a = push::Announcer::new(push::Apple::default(), push::owner());
     while !state.stop.load(Ordering::Acquire) {
         for e in a.tick(&state.dir) {
             eprintln!("review server: notification: {e}");
