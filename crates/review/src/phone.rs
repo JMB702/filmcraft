@@ -39,6 +39,10 @@ pub struct Phone {
     /// The address belongs to Apple's test service (a build run from Xcode).
     #[serde(default)]
     pub sandbox: bool,
+    /// The reviews not opened on this phone yet, as it said itself and with the cuts announced since.
+    /// `None`: its app doesn't put their number on its icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen: Option<BTreeSet<String>>,
 }
 
 /// `pairing.json`: the one pairing link that is open.
@@ -104,6 +108,7 @@ pub fn pair(d: &ReviewDir, code: &str, name: &str) -> io::Result<Option<String>>
         seen_unix: now,
         push: String::new(),
         sandbox: false,
+        unseen: None,
     });
     v.sort_by_key(|p| std::cmp::Reverse(p.seen_unix));
     v.truncate(MAX_PHONES);
@@ -163,6 +168,29 @@ pub fn set_push(d: &ReviewDir, id: &str, push: &str, sandbox: bool) -> io::Resul
     }
     save_phones(d, &v)?;
     Ok(true)
+}
+
+/// What a phone says is still to be opened on it. Only reviews there are count, so the list stays short.
+pub fn set_unseen(d: &ReviewDir, id: &str, ids: &[String]) -> io::Result<()> {
+    let live: BTreeSet<String> = reviews(d).into_iter().map(|(s, _)| s.id).collect();
+    let unseen = ids.iter().filter(|i| live.contains(*i)).cloned().collect();
+    change(d, id, |p| p.unseen = Some(unseen))
+}
+
+/// The reviews a phone hasn't opened once the cut of `share` is announced to it: a version that a newer
+/// one took the place of no longer counts. `None`: the phone doesn't keep count.
+pub fn unseen_with(d: &ReviewDir, p: &Phone, share: &str) -> Option<BTreeSet<String>> {
+    let old = p.unseen.as_ref()?;
+    Some(reviews(d).into_iter().filter(|(s, current)| *current && (s.id == share || old.contains(&s.id))).map(|(s, _)| s.id).collect())
+}
+
+/// A cut was announced to a phone.
+pub fn announced_to(d: &ReviewDir, id: &str, share: &str) -> io::Result<()> {
+    change(d, id, |p| {
+        if let Some(u) = &mut p.unseen {
+            u.insert(share.to_string());
+        }
+    })
 }
 
 /// Apple says this address is no longer in use.
@@ -354,6 +382,7 @@ mod tests {
             seen_unix: 0,
             push: String::new(),
             sandbox: false,
+            unseen: None,
         };
         save_phones(&d, &[phone("a1", &key), phone("b2", &"cd".repeat(32))]).unwrap();
         assert_eq!(proof(&d, "a1", &nonce).unwrap(), "ae8aac5e96f85a580b2f2245eb26c1395d7c49f159374d539c472d7679deb784");

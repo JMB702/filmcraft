@@ -339,8 +339,17 @@ impl<S: Service> Announcer<S> {
             if self.reached.contains(&mark) {
                 continue;
             }
+            let mut body = body.clone();
+            // a cut, not a comment: it counts on the app's icon
+            let unseen = if collapse == s.id { phone::unseen_with(d, &p, &s.id) } else { None };
+            if let Some(u) = &unseen {
+                body["aps"]["badge"] = json!(u.len());
+            }
             match self.service.send(&p, collapse, &body) {
                 Sent::Ok => {
+                    if unseen.is_some() {
+                        failed.extend(phone::announced_to(d, &p.id, &s.id).err().map(|e| e.to_string()));
+                    }
                     self.reached.insert(mark);
                 }
                 Sent::Gone => {
@@ -428,6 +437,36 @@ mod tests {
         let mut again = announcer(Fake::default());
         again.tick(&d);
         assert!(again.service.sent.is_empty());
+    }
+
+    #[test]
+    fn a_new_cut_counts_on_the_icon_of_a_phone_that_keeps_count() {
+        let (_t, d) = with_phone();
+        let id = phone::phones(&d)[0].id.clone();
+        put(&d, "00000000000000a1", "Day 05 v1", 0);
+        let mut a = announcer(Fake::default());
+        a.tick(&d);
+        put(&d, "00000000000000b1", "Day 06 v1", 0);
+        a.tick(&d);
+        assert!(a.service.sent[0].1["aps"]["badge"].is_null(), "an app that never said what it has seen");
+        phone::set_unseen(&d, &id, &["00000000000000a1".into(), "gone".into()]).unwrap();
+        put(&d, "00000000000000c1", "Day 07 v1", 0);
+        a.tick(&d);
+        assert_eq!(a.service.sent[1].1["aps"]["badge"], 2);
+        // the phone is off and says nothing; a version takes the place of one it hasn't opened
+        put(&d, "00000000000000c2", "Day 07 v2", 0);
+        a.tick(&d);
+        assert_eq!(a.service.sent[2].1["aps"]["badge"], 2);
+        put(&d, "00000000000000e1", "Day 08 v1", 0);
+        a.tick(&d);
+        assert_eq!(a.service.sent[3].1["aps"]["badge"], 3);
+        comment(&d, "00000000000000e1", "Ana", "hi");
+        a.tick(&d);
+        assert!(a.service.sent[4].1["aps"]["badge"].is_null(), "a comment leaves the number alone");
+        phone::set_unseen(&d, &id, &[]).unwrap();
+        put(&d, "00000000000000e1", "Day 08 v1", 1);
+        a.tick(&d);
+        assert_eq!(a.service.sent[5].1["aps"]["badge"], 1, "an updated cut of one that was opened");
     }
 
     #[test]

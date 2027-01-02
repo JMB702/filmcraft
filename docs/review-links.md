@@ -66,8 +66,8 @@ downloads the video and drops the one it replaces.
   for a day. Opened on the phone it hands the app a code, which the server swaps for a key of the
   phone's own. `review.phones` lists the phones; `review.removePhone` ends one at once.
 - **What it can ask for.** `/app/reviews` (the live reviews, their folders, files and sizes, and which
-  of them is the current version), `/app/push` (where to send its notifications), `/app/unpair` and
-  `/app/feedback` (below), each with its key as a bearer token. Video and comments go through the share's own link.
+  of them is the current version), `/app/push` (where to send its notifications), `/app/unseen` (the
+  reviews not opened on it yet), `/app/unpair` and `/app/feedback` (below), each with its key as a bearer token. Video and comments go through the share's own link.
 - **Versions.** Titles that differ only in a trailing `v<n>`, in one project, are versions of one
   edit. The highest that is complete is `current`; phones keep only that one.
 - **Folders.** The app shows reviews in folders, as deep as needed (`Car Thoughts/Day 05/Long Form`).
@@ -80,6 +80,9 @@ downloads the video and drops the one it replaces.
   itself works too: `share.json` has to come last, after the files. The text is the share's
   `message`, or how many notes are done. A cut older than 12 hours is not announced, a failed
   send is tried again after a minute, and a phone Apple no longer knows loses its address.
+- **The number on the app's icon.** The phone counts the reviews it hasn't opened and tells the server
+  which they are. A notification for a cut carries the number with that cut in it, so it is right
+  while the app is closed too. Comments don't count.
 - **Comments.** The first comment somebody else makes on a review is announced too, with its text.
   That is the only one for that link: later comments, by anyone, and those on an updated cut stay
   quiet; a new version has a link of its own. The phones belong to this Mac's owner, so a comment

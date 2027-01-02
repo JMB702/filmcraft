@@ -537,6 +537,19 @@ fn app(w: &mut TcpStream, req: &Request, peer: SocketAddr, state: &State, sub: &
                 Err(e) => error_reply(w, 500, &failed(e), &[]),
             }
         }
+        ("POST", "unseen") => {
+            let v = body();
+            let Some(ids) = v.get("reviews").and_then(Value::as_array) else { return error_reply(w, 400, "Which reviews?", &[]) };
+            let ids: Vec<String> = ids.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            let set = {
+                let _g = lock(&state.write);
+                phone::set_unseen(&state.dir, &p.id, &ids)
+            };
+            match set {
+                Ok(()) => json_reply(w, 200, &json!({ "ok": true }), false),
+                Err(e) => error_reply(w, 500, &failed(e), &[]),
+            }
+        }
         ("POST", "unpair") => {
             let _g = lock(&state.write);
             match phone::remove(&state.dir, &p.id) {

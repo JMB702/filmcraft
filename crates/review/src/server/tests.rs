@@ -421,6 +421,11 @@ fn a_paired_phone_lists_the_reviews_and_nobody_else_does() {
     assert_eq!(push("../../x"), 400);
     assert_eq!(push(&"0A".repeat(32)), 200);
     assert_eq!(crate::phone::phones(&r.dir)[0].push, "0a".repeat(32));
+    let unseen = |auth: &str, v: serde_json::Value| req(r.addr, "POST", "/app/unseen", &[("Authorization", auth)], v.to_string().as_bytes()).status;
+    assert_eq!(unseen("Bearer x", json!({ "reviews": [] })), 401);
+    assert_eq!(unseen(&auth, json!({})), 400);
+    assert_eq!(unseen(&auth, json!({ "reviews": [r.share.id, "../../x", 7] })), 200);
+    assert_eq!(crate::phone::phones(&r.dir)[0].unseen.as_ref().unwrap().iter().collect::<Vec<_>>(), [&r.share.id], "only reviews there are");
     assert_eq!(req(r.addr, "POST", "/app/unpair", &[("Authorization", &auth)], b"{}").status, 200);
     assert_eq!(req(r.addr, "GET", "/app/reviews", &[("Authorization", &auth)], b"").status, 401);
 }
